@@ -300,6 +300,8 @@ let currentDoc = null; // DocDetail {meta, pages}
 let currentPageIdx = -1;
 let selectMode = null;
 let selected = [];
+let pageSelectionDrag = null;
+let pageSelectionScrollFrame = 0;
 let bust = Date.now();
 
 // ---------------- 文档库 ----------------
@@ -500,17 +502,130 @@ function startBatchRotate() {
   if (!currentDoc.pages.length) return toast("文档没有页面");
   selectMode = "rotate";
   selected = [];
-  toast("选择要旋转的页面，然后使用底部旋转按钮");
+  toast("滑动选择要旋转的页面，然后使用底部旋转按钮");
   refreshDoc();
+}
+function stopPageSelectionDrag() {
+  if (pageSelectionScrollFrame) cancelAnimationFrame(pageSelectionScrollFrame);
+  pageSelectionScrollFrame = 0;
+  pageSelectionDrag = null;
 }
 function updatePageSelectionActions() {
   const selectingForRotation = selectMode === "rotate";
+  $("page-grid").classList.toggle("selecting", selectingForRotation);
+  if (!selectingForRotation) stopPageSelectionDrag();
   $("page-selection-actions").style.display = selectingForRotation ? "flex" : "none";
   $("btn-add-page").style.display = selectingForRotation ? "none" : "";
   $("btn-doc-ocr").style.display = selectingForRotation ? "none" : "";
   $("btn-export").style.display = selectingForRotation ? "none" : "";
   $("page-selection-count").textContent = `已选 ${selected.length} 页`;
 }
+function setRotatePageSelected(pageId, shouldSelect) {
+  const page = currentDoc.pages.find((item) => item.meta.id === pageId);
+  if (!page || page.meta.processing) return;
+  const index = selected.indexOf(pageId);
+  if (shouldSelect && index < 0) selected.push(pageId);
+  else if (!shouldSelect && index >= 0) selected.splice(index, 1);
+
+  const cell = $("page-grid").querySelector(`[data-page-id="${pageId}"]`);
+  if (!cell) return;
+  const selectedIndex = selected.indexOf(pageId);
+  cell.classList.toggle("selected", selectedIndex >= 0);
+  cell.querySelector(".sel-badge")?.remove();
+  cell.querySelector(".ocr-mark")?.remove();
+  if (selectedIndex >= 0) {
+    const badge = document.createElement("span");
+    badge.className = "sel-badge";
+    badge.textContent = String(selectedIndex + 1);
+    cell.appendChild(badge);
+  } else if (page.meta.ocr_done) {
+    const mark = document.createElement("span");
+    mark.className = "ocr-mark";
+    mark.textContent = "已识别";
+    cell.appendChild(mark);
+  }
+  selected.forEach((id, i) => {
+    const badge = $("page-grid").querySelector(`[data-page-id="${id}"] .sel-badge`);
+    if (badge) badge.textContent = String(i + 1);
+  });
+  updatePageSelectionActions();
+}
+const pageGrid = $("page-grid");
+function updatePageSelectionAtPoint(x, y) {
+  const cell = document.elementFromPoint(x, y)?.closest(".page-cell");
+  if (!cell || !pageGrid.contains(cell) || cell.dataset.pageId === pageSelectionDrag.lastPageId) return;
+  pageSelectionDrag.lastPageId = cell.dataset.pageId;
+  setRotatePageSelected(cell.dataset.pageId, pageSelectionDrag.select);
+}
+function autoScrollPageSelection() {
+  pageSelectionScrollFrame = 0;
+  if (!pageSelectionDrag?.moved) return;
+  const scroll = pageGrid.closest(".scroll");
+  const bounds = scroll.getBoundingClientRect();
+  const edgeSize = 48;
+  let speed = 0;
+  if (pageSelectionDrag.y < bounds.top + edgeSize && scroll.scrollTop > 0) {
+    speed = -Math.ceil((bounds.top + edgeSize - pageSelectionDrag.y) / 6);
+  } else if (pageSelectionDrag.y > bounds.bottom - edgeSize &&
+             scroll.scrollTop + scroll.clientHeight < scroll.scrollHeight) {
+    speed = Math.ceil((pageSelectionDrag.y - (bounds.bottom - edgeSize)) / 6);
+  }
+  if (speed) {
+    scroll.scrollTop += speed;
+    updatePageSelectionAtPoint(pageSelectionDrag.x, pageSelectionDrag.y);
+    pageSelectionScrollFrame = requestAnimationFrame(autoScrollPageSelection);
+  }
+}
+pageGrid.addEventListener("pointerdown", (e) => {
+  if (selectMode !== "rotate" || pageSelectionDrag || e.button !== 0) return;
+  const cell = e.target.closest(".page-cell");
+  if (!cell || !pageGrid.contains(cell)) return;
+  const page = currentDoc.pages.find((item) => item.meta.id === cell.dataset.pageId);
+  if (page?.meta.processing) return toast("页面仍在处理中，请稍候");
+
+  e.preventDefault();
+  e.stopPropagation();
+  const isSelected = selected.includes(cell.dataset.pageId);
+  pageSelectionDrag = {
+    pointerId: e.pointerId,
+    select: !isSelected,
+    lastPageId: null,
+    startX: e.clientX,
+    startY: e.clientY,
+    x: e.clientX,
+    y: e.clientY,
+    moved: false,
+  };
+  pageGrid.setPointerCapture(e.pointerId);
+  updatePageSelectionAtPoint(e.clientX, e.clientY);
+}, true);
+pageGrid.addEventListener("pointermove", (e) => {
+  if (!pageSelectionDrag || pageSelectionDrag.pointerId !== e.pointerId) return;
+  e.preventDefault();
+  pageSelectionDrag.x = e.clientX;
+  pageSelectionDrag.y = e.clientY;
+  if (!pageSelectionDrag.moved &&
+      Math.hypot(e.clientX - pageSelectionDrag.startX, e.clientY - pageSelectionDrag.startY) >= 8) {
+    pageSelectionDrag.moved = true;
+  }
+  if (pageSelectionDrag.moved && !pageSelectionScrollFrame) {
+    pageSelectionScrollFrame = requestAnimationFrame(autoScrollPageSelection);
+  }
+  updatePageSelectionAtPoint(e.clientX, e.clientY);
+});
+function endPageSelectionPointer(e) {
+  if (pageSelectionDrag?.pointerId !== e.pointerId) return;
+  stopPageSelectionDrag();
+}
+pageGrid.addEventListener("pointerup", endPageSelectionPointer);
+pageGrid.addEventListener("pointercancel", endPageSelectionPointer);
+pageGrid.addEventListener("lostpointercapture", endPageSelectionPointer);
+pageGrid.addEventListener("click", (e) => {
+  if (selectMode === "rotate") {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+}, true);
 async function toggleSelect(pageId) {
   const i = selected.indexOf(pageId);
   if (i >= 0) selected.splice(i, 1);
@@ -1003,10 +1118,16 @@ pageViewer.addEventListener("pointermove", (e) => {
     updatePageZoom();
   }
 });
-function endPagePointer(e) {
-  const wasSingleTap = pagePointers.size === 1 && pageGesture?.type === "pan" &&
+function endPagePointer(e, canceled = false) {
+  const gesture = pageGesture;
+  const deltaX = e.clientX - (gesture?.x ?? e.clientX);
+  const deltaY = e.clientY - (gesture?.y ?? e.clientY);
+  const wasSwipe = !canceled && pagePointers.size === 1 && gesture?.type === "pan" &&
+    pageZoom === 1 && pageRotationDelta === 0 &&
+    Math.abs(deltaX) >= 56 && Math.abs(deltaX) > Math.abs(deltaY) * 1.2;
+  const wasSingleTap = !canceled && pagePointers.size === 1 && pageGesture?.type === "pan" &&
     Date.now() - pageGesture.tap < 280 &&
-    Math.hypot(e.clientX - pageGesture.x, e.clientY - pageGesture.y) < 12;
+    Math.hypot(deltaX, deltaY) < 12;
   pagePointers.delete(e.pointerId);
   if (pagePointers.size === 1) {
     const [x, y] = [...pagePointers.values()][0];
@@ -1026,6 +1147,7 @@ function endPagePointer(e) {
       lastPageTap = now;
     }
   }
+  if (wasSwipe) navigatePreviewPage(deltaX < 0 ? 1 : -1);
 }
 async function finishPageRotation() {
   const turns = Math.round(pageRotationDelta);
@@ -1073,7 +1195,7 @@ async function finishPageRotation() {
   }
 }
 pageViewer.addEventListener("pointerup", endPagePointer);
-pageViewer.addEventListener("pointercancel", endPagePointer);
+pageViewer.addEventListener("pointercancel", (e) => endPagePointer(e, true));
 pageViewer.addEventListener("wheel", (e) => {
   e.preventDefault();
   setPageZoom(pageZoom + (e.deltaY < 0 ? 0.2 : -0.2));

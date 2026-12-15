@@ -167,6 +167,7 @@ body {
 
 /* ---------- 文档详情 ---------- */
 .page-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(108px, 1fr)); gap: 14px; }
+.page-grid.selecting .page-cell { touch-action: none; }
 .page-cell {
   position: relative; border-radius: var(--r-md); overflow: hidden; cursor: pointer;
   background: var(--card); border: 1px solid var(--line); box-shadow: var(--shadow-sm);

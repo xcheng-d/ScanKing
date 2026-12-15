@@ -21,6 +21,7 @@ use crate::resize::resize_rgb;
 use anyhow::{anyhow, bail, Context, Result};
 use image::{imageops, DynamicImage, RgbImage};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -241,6 +242,18 @@ fn source_image_path(page_dir: &Path) -> Option<PathBuf> {
         .iter()
         .map(|name| page_dir.join(name))
         .find(|path| path.exists())
+}
+
+fn rollback_page_moves(moved: &[(PathBuf, PathBuf)]) -> Vec<String> {
+    moved
+        .iter()
+        .rev()
+        .filter_map(|(source, target)| {
+            fs::rename(target, source)
+                .err()
+                .map(|error| format!("{}：{error}", source.display()))
+        })
+        .collect()
 }
 
 impl Store {
@@ -858,6 +871,116 @@ impl Store {
         if dir.exists() {
             fs::remove_dir_all(dir)?;
         }
+        Ok(())
+    }
+
+    pub fn move_page(&self, source_doc_id: &str, target_doc_id: &str, page_id: &str) -> Result<()> {
+        self.move_pages(source_doc_id, target_doc_id, &[page_id.to_string()])
+    }
+
+    pub fn move_pages(
+        &self,
+        source_doc_id: &str,
+        target_doc_id: &str,
+        page_ids: &[String],
+    ) -> Result<()> {
+        if source_doc_id == target_doc_id {
+            bail!("目标文档与当前文档相同");
+        }
+        if page_ids.is_empty() {
+            bail!("请选择要移动的页面");
+        }
+
+        let mut source = self.load_doc(source_doc_id)?;
+        let mut target = self.load_doc(target_doc_id)?;
+        let requested: HashSet<&str> = page_ids.iter().map(String::as_str).collect();
+        if requested.len() != page_ids.len() {
+            bail!("页面列表包含重复项");
+        }
+
+        let pages: Vec<PageMeta> = source
+            .pages
+            .iter()
+            .filter(|page| requested.contains(page.id.as_str()))
+            .cloned()
+            .collect();
+        if pages.len() != page_ids.len() {
+            bail!("页面不存在");
+        }
+        if pages.iter().any(|page| page.processing) {
+            bail!("页面仍在处理中，暂时无法移动");
+        }
+        if pages
+            .iter()
+            .any(|page| target.pages.iter().any(|target_page| target_page.id == page.id))
+        {
+            bail!("目标文档已存在相同页面");
+        }
+
+        let page_moves: Vec<(PathBuf, PathBuf)> = pages
+            .iter()
+            .map(|page| {
+                (
+                    self.page_dir(source_doc_id, &page.id),
+                    self.page_dir(target_doc_id, &page.id),
+                )
+            })
+            .collect();
+        for (source_dir, target_dir) in &page_moves {
+            if !source_dir.is_dir() {
+                bail!("页面文件不存在");
+            }
+            if target_dir.exists() {
+                bail!("目标页面文件已存在");
+            }
+        }
+
+        let mut moved = Vec::with_capacity(page_moves.len());
+        for (source_dir, target_dir) in &page_moves {
+            if let Err(error) = fs::rename(source_dir, target_dir) {
+                let rollback_errors = rollback_page_moves(&moved);
+                if rollback_errors.is_empty() {
+                    return Err(error).context("移动页面文件失败，已回滚");
+                }
+                return Err(anyhow!(
+                    "移动页面文件失败：{error}；回滚失败：{}",
+                    rollback_errors.join("；")
+                ));
+            }
+            moved.push((source_dir.clone(), target_dir.clone()));
+        }
+
+        let original_target = target.clone();
+        target.pages.extend(pages);
+
+        if let Err(error) = self.save_doc(&mut target) {
+            let rollback_errors = rollback_page_moves(&moved);
+            if rollback_errors.is_empty() {
+                return Err(error).context("保存目标文档失败，页面文件已回滚");
+            }
+            return Err(anyhow!(
+                "保存目标文档失败：{error}；回滚失败：{}",
+                rollback_errors.join("；")
+            ));
+        }
+
+        source.pages.retain(|page| !requested.contains(page.id.as_str()));
+        if let Err(error) = self.save_doc(&mut source) {
+            let target_meta_path = self.doc_dir(target_doc_id).join("meta.json");
+            let mut rollback_errors = atomic_write_json(&target_meta_path, &original_target)
+                .err()
+                .map(|error| vec![error.to_string()])
+                .unwrap_or_default();
+            rollback_errors.extend(rollback_page_moves(&moved));
+            if rollback_errors.is_empty() {
+                return Err(error).context("保存源文档失败，页面移动已回滚");
+            }
+            return Err(anyhow!(
+                "保存源文档失败：{error}；回滚失败：{}",
+                rollback_errors.join("；")
+            ));
+        }
+
         Ok(())
     }
 

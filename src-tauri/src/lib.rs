@@ -218,6 +218,25 @@ async fn page_delete(state: tauri::State<'_, AppState>, doc_id: String, page_id:
 }
 
 #[tauri::command]
+async fn pages_move(
+    state: tauri::State<'_, AppState>,
+    source_doc_id: String,
+    target_doc_id: String,
+    page_ids: Vec<String>,
+) -> CmdResult<()> {
+    let store = state.store.clone();
+    let processing_lock = state.page_processing.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = processing_lock.lock().map_err(err_str)?;
+        store
+            .move_pages(&source_doc_id, &target_doc_id, &page_ids)
+            .map_err(err_str)
+    })
+    .await
+    .map_err(err_str)?
+}
+
+#[tauri::command]
 async fn pages_reorder(
     state: tauri::State<'_, AppState>,
     doc_id: String,
@@ -567,6 +586,7 @@ pub fn run() {
             page_set_geometry,
             page_set_filter,
             page_delete,
+            pages_move,
             pages_reorder,
             idcard_compose,
             doc_export_pdf,

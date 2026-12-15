@@ -282,7 +282,44 @@ fn test_store_full_workflow() {
         assert!(data.len() > 1000);
     }
 
-    store.delete_page(&doc.id, &p2.meta.id).unwrap();
+    let target = store.create_doc("归档文档").unwrap();
+    store
+        .save_ocr_text(&doc.id, &p2.meta.id, "需要保留的识别文本")
+        .unwrap();
+    let pending = store.add_page_pending(&doc.id, &bytes).unwrap();
+    assert!(store
+        .move_page(&doc.id, &target.id, &pending.meta.id)
+        .is_err());
+    assert_eq!(store.get_doc(&doc.id).unwrap().pages.len(), 4);
+
+    let source_page_dirs = [&p1, &p2].map(|page| std::path::Path::new(&page.work)
+        .parent()
+        .unwrap()
+        .to_path_buf());
+    store
+        .move_pages(
+            &doc.id,
+            &target.id,
+            &[p1.meta.id.clone(), p2.meta.id.clone()],
+        )
+        .unwrap();
+    assert!(source_page_dirs.iter().all(|dir| !dir.exists()));
+    assert_eq!(store.get_doc(&doc.id).unwrap().pages.len(), 2);
+    let moved_doc = store.get_doc(&target.id).unwrap();
+    assert_eq!(moved_doc.pages.len(), 2);
+    assert_eq!(moved_doc.pages[0].id, p2.meta.id);
+    assert_eq!(moved_doc.pages[1].id, p1.meta.id);
+    assert_eq!(
+        store.get_ocr_text(&target.id, &p2.meta.id).as_deref(),
+        Some("需要保留的识别文本")
+    );
+    assert!(std::path::Path::new(&store.page_info(&target.id, &p1.meta.id).unwrap().work).exists());
+    assert!(store
+        .move_page(&target.id, &target.id, &p2.meta.id)
+        .is_err());
+
+    store.delete_page(&target.id, &p2.meta.id).unwrap();
+    store.delete_doc(&target.id).unwrap();
     store.delete_doc(&doc.id).unwrap();
     assert_eq!(store.list_docs().unwrap().len(), 0);
 

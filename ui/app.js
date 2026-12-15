@@ -480,6 +480,7 @@ $("btn-doc-menu").onclick = () => {
       } },
     { label: "证件拼页（选两页合成 A4）", fn: startIdCard },
     { label: "批量旋转页面", fn: startBatchRotate },
+    { label: "批量移动页面", fn: startBatchMove },
     { label: "查看全部识别文本", fn: async () => {
         const t = await call("doc_ocr_text", { docId: currentDocId });
         t.trim() ? textSheet("识别文本", t) : toast("还没有已识别的页面");
@@ -505,22 +506,37 @@ function startBatchRotate() {
   toast("滑动选择要旋转的页面，然后使用底部旋转按钮");
   refreshDoc();
 }
+function startBatchMove() {
+  if (!currentDoc.pages.length) return toast("文档没有页面");
+  selectMode = "move";
+  selected = [];
+  toast("滑动选择要移动的页面，然后使用底部移动按钮");
+  refreshDoc();
+}
 function stopPageSelectionDrag() {
   if (pageSelectionScrollFrame) cancelAnimationFrame(pageSelectionScrollFrame);
   pageSelectionScrollFrame = 0;
   pageSelectionDrag = null;
 }
+function isMultiPageSelectionMode() {
+  return selectMode === "rotate" || selectMode === "move";
+}
 function updatePageSelectionActions() {
   const selectingForRotation = selectMode === "rotate";
-  $("page-grid").classList.toggle("selecting", selectingForRotation);
-  if (!selectingForRotation) stopPageSelectionDrag();
-  $("page-selection-actions").style.display = selectingForRotation ? "flex" : "none";
-  $("btn-add-page").style.display = selectingForRotation ? "none" : "";
-  $("btn-doc-ocr").style.display = selectingForRotation ? "none" : "";
-  $("btn-export").style.display = selectingForRotation ? "none" : "";
+  const selectingForMove = selectMode === "move";
+  const selectingPages = selectingForRotation || selectingForMove;
+  $("page-grid").classList.toggle("selecting", selectingPages);
+  if (!selectingPages) stopPageSelectionDrag();
+  $("page-selection-actions").style.display = selectingPages ? "flex" : "none";
+  $("btn-rotate-selected-ccw").style.display = selectingForRotation ? "" : "none";
+  $("btn-rotate-selected-cw").style.display = selectingForRotation ? "" : "none";
+  $("btn-move-selected").style.display = selectingForMove ? "" : "none";
+  $("btn-add-page").style.display = selectingPages ? "none" : "";
+  $("btn-doc-ocr").style.display = selectingPages ? "none" : "";
+  $("btn-export").style.display = selectingPages ? "none" : "";
   $("page-selection-count").textContent = `已选 ${selected.length} 页`;
 }
-function setRotatePageSelected(pageId, shouldSelect) {
+function setBatchPageSelected(pageId, shouldSelect) {
   const page = currentDoc.pages.find((item) => item.meta.id === pageId);
   if (!page || page.meta.processing) return;
   const index = selected.indexOf(pageId);
@@ -555,7 +571,7 @@ function updatePageSelectionAtPoint(x, y) {
   const cell = document.elementFromPoint(x, y)?.closest(".page-cell");
   if (!cell || !pageGrid.contains(cell) || cell.dataset.pageId === pageSelectionDrag.lastPageId) return;
   pageSelectionDrag.lastPageId = cell.dataset.pageId;
-  setRotatePageSelected(cell.dataset.pageId, pageSelectionDrag.select);
+  setBatchPageSelected(cell.dataset.pageId, pageSelectionDrag.select);
 }
 function autoScrollPageSelection() {
   pageSelectionScrollFrame = 0;
@@ -577,7 +593,7 @@ function autoScrollPageSelection() {
   }
 }
 pageGrid.addEventListener("pointerdown", (e) => {
-  if (selectMode !== "rotate" || pageSelectionDrag || e.button !== 0) return;
+  if (!isMultiPageSelectionMode() || pageSelectionDrag || e.button !== 0) return;
   const cell = e.target.closest(".page-cell");
   if (!cell || !pageGrid.contains(cell)) return;
   const page = currentDoc.pages.find((item) => item.meta.id === cell.dataset.pageId);
@@ -621,7 +637,7 @@ pageGrid.addEventListener("pointerup", endPageSelectionPointer);
 pageGrid.addEventListener("pointercancel", endPageSelectionPointer);
 pageGrid.addEventListener("lostpointercapture", endPageSelectionPointer);
 pageGrid.addEventListener("click", (e) => {
-  if (selectMode === "rotate") {
+  if (isMultiPageSelectionMode()) {
     e.preventDefault();
     e.stopPropagation();
   }
@@ -630,7 +646,7 @@ async function toggleSelect(pageId) {
   const i = selected.indexOf(pageId);
   if (i >= 0) selected.splice(i, 1);
   else selected.push(pageId);
-  if (selectMode === "rotate") {
+  if (isMultiPageSelectionMode()) {
     updatePageSelectionActions();
     return refreshDoc();
   }
@@ -688,6 +704,49 @@ async function rotateSelectedPages(direction) {
 }
 $("btn-rotate-selected-ccw").onclick = () => rotateSelectedPages(-1);
 $("btn-rotate-selected-cw").onclick = () => rotateSelectedPages(1);
+async function movePagesToOtherDocument(pageIds) {
+  if (!pageIds.length) return toast("请先选择页面");
+  const sourceDocId = currentDocId;
+  let destinations;
+  try {
+    destinations = (await call("lib_list")).filter((doc) => doc.id !== sourceDocId);
+  } catch (error) {
+    console.error("加载目标文档失败：", error);
+    return;
+  }
+  if (!destinations.length) return toast("请先创建另一个文档");
+
+  menuSheet("移动到其他文档", destinations.map((doc) => ({
+    label: `${doc.title}（${doc.page_count} 页）`,
+    fn: async () => {
+      loading(true, `正在移动 ${pageIds.length} 页…`);
+      try {
+        await call("pages_move", {
+          sourceDocId,
+          targetDocId: doc.id,
+          pageIds,
+        });
+        bust = Date.now();
+        if (currentDocId === sourceDocId) {
+          selectMode = null;
+          selected = [];
+          await refreshDoc();
+        }
+        await loadLibrary($("search-input").value);
+        toast(`已移动 ${pageIds.length} 页到「${doc.title}」`);
+      } catch (error) {
+        console.error("移动页面失败：", error);
+      } finally {
+        loading(false);
+      }
+    },
+  })));
+}
+const moveSinglePage = (pageId) => movePagesToOtherDocument([pageId]);
+$("btn-move-selected").onclick = () => {
+  if (selectMode !== "move") return;
+  void movePagesToOtherDocument([...selected]);
+};
 function pageMenu(idx) {
   const p = currentDoc.pages[idx];
   const ids = currentDoc.pages.map((x) => x.meta.id);
@@ -696,6 +755,7 @@ function pageMenu(idx) {
     { label: "识别文字", fn: async () => { openPage(idx); runPageOcr(); } },
     { label: "保存图片到相册", fn: () => savePageToGallery(idx) },
     { label: "分享图片（微信等）", fn: () => sharePage(idx) },
+    ...(!selectMode ? [{ label: "移动到其他文档", fn: () => moveSinglePage(p.meta.id) }] : []),
     ...(idx > 0 ? [{ label: "前移", fn: async () => { [ids[idx - 1], ids[idx]] = [ids[idx], ids[idx - 1]]; await call("pages_reorder", { docId: currentDocId, pageIds: ids }); refreshDoc(); } }] : []),
     ...(idx < ids.length - 1 ? [{ label: "后移", fn: async () => { [ids[idx + 1], ids[idx]] = [ids[idx], ids[idx + 1]]; await call("pages_reorder", { docId: currentDocId, pageIds: ids }); refreshDoc(); } }] : []),
     { label: "删除此页", danger: true, fn: () => confirmSheet("删除此页？", "删除", async () => { await call("page_delete", { docId: currentDocId, pageId: p.meta.id }); await refreshDoc(); }) },

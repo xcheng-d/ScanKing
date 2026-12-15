@@ -197,7 +197,14 @@ fn test_warp_produces_upright_page() {
 fn test_filters_run() {
     let (img, truth) = synth_photo();
     let warped = warp_quad(&img, order_quad(truth));
-    for f in [Filter::Original, Filter::Enhance, Filter::Bw, Filter::Gray, Filter::Shadow] {
+    for f in [
+        Filter::Original,
+        Filter::Enhance,
+        Filter::Bw,
+        Filter::BwRed,
+        Filter::Gray,
+        Filter::Shadow,
+    ] {
         let out = apply_filter(&warped, f);
         assert_eq!((out.width(), out.height()), (warped.width(), warped.height()));
     }
@@ -215,6 +222,90 @@ fn test_filters_run() {
 }
 
 #[test]
+fn test_bw_red_preserves_faint_lines_and_red_stamps() {
+    assert_eq!(Filter::from_name("bw_red"), Filter::BwRed);
+    let mut img = image::RgbImage::from_pixel(65, 65, image::Rgb([255, 255, 255]));
+    for x in 10..55 {
+        img.put_pixel(x, 32, image::Rgb([195, 195, 195]));
+    }
+    for y in 30..35 {
+        for x in 30..35 {
+            img.put_pixel(x, y, image::Rgb([210, 50, 45]));
+        }
+    }
+    for y in 39..44 {
+        for x in 39..44 {
+            img.put_pixel(x, y, image::Rgb([211, 140, 174]));
+        }
+    }
+    img.put_pixel(35, 32, image::Rgb([150, 130, 142]));
+    img.put_pixel(8, 8, image::Rgb([210, 50, 45]));
+    img.put_pixel(9, 8, image::Rgb([120, 100, 112]));
+
+    let bw = apply_filter(&img, Filter::Bw);
+    let bw_red = apply_filter(&img, Filter::BwRed);
+    assert!(
+        bw.get_pixel(20, 32)[0] > 200,
+        "测试细线应在普通黑白滤镜中变淡"
+    );
+    assert!(bw_red.get_pixel(20, 32)[0] < 200, "黑字红章滤镜应保留淡细线");
+    assert_eq!(bw_red.get_pixel(32, 32), &image::Rgb([255, 0, 0]));
+    assert_eq!(bw_red.get_pixel(40, 40), &image::Rgb([255, 0, 0]));
+    let red_fringe = bw_red.get_pixel(35, 32);
+    assert_eq!(red_fringe[0], red_fringe[1], "弱色偏边缘不应被染成红色");
+    assert_eq!(red_fringe[1], red_fringe[2]);
+    let isolated_red = bw_red.get_pixel(8, 8);
+    assert_eq!(isolated_red[0], isolated_red[1], "孤立红色噪点应被滤除");
+    assert_eq!(isolated_red[1], isolated_red[2]);
+    assert_eq!(bw_red.get_pixel(5, 5), &image::Rgb([255, 255, 255]));
+
+    let mut paper = image::RgbImage::from_pixel(65, 65, image::Rgb([210, 218, 226]));
+    paper.put_pixel(32, 32, image::Rgb([180, 190, 200]));
+    let denoised = apply_filter(&paper, Filter::BwRed);
+    assert!(
+        denoised.get_pixel(32, 32)[0] > 200,
+        "孤立的浅色纸面噪点不应变成黑点"
+    );
+
+    let mut pink_paper = image::RgbImage::from_pixel(65, 65, image::Rgb([255, 205, 215]));
+    for y in 25..40 {
+        for x in 25..40 {
+            pink_paper.put_pixel(x, y, image::Rgb([210, 50, 45]));
+        }
+    }
+    let pink_filtered = apply_filter(&pink_paper, Filter::BwRed);
+    assert_eq!(
+        pink_filtered.get_pixel(32, 32),
+        &image::Rgb([255, 0, 0]),
+        "粉色纸上的红章应保留"
+    );
+    assert_eq!(
+        pink_filtered.get_pixel(10, 10)[0],
+        pink_filtered.get_pixel(10, 10)[1],
+        "粉色纸面不能误判为红章"
+    );
+    assert!(
+        pink_filtered.get_pixel(10, 10)[0] > 200,
+        "粉色纸面应归一为白色"
+    );
+
+    let mut cyan_text = image::RgbImage::from_pixel(65, 65, image::Rgb([255, 255, 255]));
+    for x in 10..55 {
+        cyan_text.put_pixel(x, 32, image::Rgb([190, 220, 240]));
+    }
+    let ordinary = apply_filter(&cyan_text, Filter::Bw);
+    let color_aware = apply_filter(&cyan_text, Filter::BwRed);
+    assert!(
+        ordinary.get_pixel(20, 32)[0] > 200,
+        "普通黑白滤镜应复现低对比蓝色细线变淡的问题"
+    );
+    assert!(
+        color_aware.get_pixel(20, 32)[0] < 40,
+        "黑字红章滤镜应利用红通道保留低对比蓝色细线"
+    );
+}
+
+#[test]
 fn test_store_full_workflow() {
     let root = std::env::temp_dir().join(format!("sk_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -225,6 +316,8 @@ fn test_store_full_workflow() {
     let bytes = jpeg_bytes(&img);
     let p1 = store.add_page(&doc.id, &bytes).unwrap();
     let p2 = store.add_page(&doc.id, &bytes).unwrap();
+    assert_eq!(p1.meta.filter, "bw_red");
+    assert_eq!(p2.meta.filter, "bw_red");
     assert!(p1.detection_confidence.is_some());
     // 角点已做亚像素精化，JPEG 重编码的微小像素差异会带来亚像素级抖动，用容差比较
     let redetected = store.detect_page(&doc.id, &p1.meta.id).unwrap();
@@ -255,6 +348,22 @@ fn test_store_full_workflow() {
 
     let info = store.set_filter(&doc.id, &p1.meta.id, "bw").unwrap();
     assert_eq!(info.meta.filter, "bw");
+
+    let updated = store
+        .set_filters(
+            &doc.id,
+            &[p1.meta.id.clone(), p2.meta.id.clone()],
+            "bw_red",
+        )
+        .unwrap();
+    assert_eq!(updated.len(), 2);
+    assert!(updated.iter().all(|page| page.meta.filter == "bw_red"));
+    assert!(store
+        .set_filters(&doc.id, &[p1.meta.id.clone(), p1.meta.id.clone()], "original")
+        .is_err());
+    assert!(store
+        .set_filters(&doc.id, &[p1.meta.id.clone()], "unknown")
+        .is_err());
 
     let manual = [[100.0f32, 100.0], [900.0, 120.0], [880.0, 700.0], [90.0, 680.0]];
     let info = store.set_geometry(&doc.id, &p1.meta.id, Some(manual), 1).unwrap();

@@ -213,6 +213,23 @@ async fn page_set_filter(
 }
 
 #[tauri::command]
+async fn pages_set_filter(
+    state: tauri::State<'_, AppState>,
+    doc_id: String,
+    page_ids: Vec<String>,
+    filter: String,
+) -> CmdResult<Vec<PageInfo>> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .set_filters(&doc_id, &page_ids, &filter)
+            .map_err(err_str)
+    })
+    .await
+    .map_err(err_str)?
+}
+
+#[tauri::command]
 async fn page_delete(state: tauri::State<'_, AppState>, doc_id: String, page_id: String) -> CmdResult<()> {
     state.store.delete_page(&doc_id, &page_id).map_err(err_str)
 }
@@ -585,6 +602,7 @@ pub fn run() {
             page_redetect,
             page_set_geometry,
             page_set_filter,
+            pages_set_filter,
             page_delete,
             pages_move,
             pages_reorder,

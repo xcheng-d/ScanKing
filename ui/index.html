@@ -64,6 +64,7 @@
         <span id="page-selection-count">已选 0 页</span>
         <button class="btn" id="btn-rotate-selected-ccw">逆时针 90°</button>
         <button class="btn" id="btn-rotate-selected-cw">顺时针 90°</button>
+        <button class="btn" id="btn-filter-selected">修改滤镜</button>
         <button class="btn" id="btn-move-selected">移动到其他文档</button>
         <button class="btn" id="btn-cancel-page-selection">取消</button>
       </div>
@@ -141,8 +142,9 @@
     <div class="editor-bar" id="filter-bar" style="display:none">
       <div class="filter-chips-scroll" id="filter-chips-scroll">
         <button class="filter-chip" data-filter="original">原图</button>
-        <button class="filter-chip active" data-filter="enhance">增强</button>
+        <button class="filter-chip" data-filter="enhance">增强</button>
         <button class="filter-chip" data-filter="bw">黑白</button>
+        <button class="filter-chip active" data-filter="bw_red">黑字红章</button>
         <button class="filter-chip" data-filter="gray">灰度</button>
         <button class="filter-chip" data-filter="shadow">去阴影</button>
       </div>

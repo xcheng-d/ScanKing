@@ -1,4 +1,4 @@
-//! 增强滤镜：原图 / 增强 / 黑白 / 灰度 / 去阴影
+//! 增强滤镜：原图 / 增强 / 黑白 / 黑字红章 / 灰度 / 去阴影
 //! 核心思路：低频背景估计（缩小→高斯模糊→双线性上采样）做光照展平，
 //! 避免全分辨率大半径模糊的内存和耗时。
 //! 增强管线 = 三通道白平衡 → 亮度 CLAHE → 导向滤波去噪 → USM 锐化。
@@ -13,6 +13,7 @@ pub enum Filter {
     Original,
     Enhance,
     Bw,
+    BwRed,
     Gray,
     Shadow,
 }
@@ -22,6 +23,7 @@ impl Filter {
         match s {
             "enhance" => Filter::Enhance,
             "bw" => Filter::Bw,
+            "bw_red" => Filter::BwRed,
             "gray" => Filter::Gray,
             "shadow" => Filter::Shadow,
             _ => Filter::Original,
@@ -32,6 +34,7 @@ impl Filter {
             Filter::Original => "original",
             Filter::Enhance => "enhance",
             Filter::Bw => "bw",
+            Filter::BwRed => "bw_red",
             Filter::Gray => "gray",
             Filter::Shadow => "shadow",
         }
@@ -43,6 +46,7 @@ pub fn apply_filter(img: &RgbImage, f: Filter) -> RgbImage {
         Filter::Original => img.clone(),
         Filter::Enhance => enhance(img),
         Filter::Bw => gray_to_rgb(&binarize(img)),
+        Filter::BwRed => bw_red(img),
         Filter::Gray => gray_to_rgb(&shadow_gray(img, false)),
         Filter::Shadow => gray_to_rgb(&shadow_gray(img, true)),
     }
@@ -423,13 +427,20 @@ fn upsample_bilinear(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) ->
 /// T = m·(1 + k·(σ/R − 1))，均值 m 与标准差 σ 用滑动窗口和 O(N) 求出（无积分图大内存开销）。
 /// 相比单阈值，对不均匀光照 + 低对比铅笔字更鲁棒；阈值附近 SOFT 灰度过渡形成软边界，消除锯齿。
 fn binarize(img: &RgbImage) -> GrayImage {
+    binarize_with_sensitivity(img, 0.30)
+}
+
+fn binarize_with_sensitivity(img: &RgbImage, sensitivity: f32) -> GrayImage {
     let gray = imageops::grayscale(img);
+    binarize_gray_with_sensitivity(&gray, sensitivity)
+}
+
+fn binarize_gray_with_sensitivity(gray: &GrayImage, sensitivity: f32) -> GrayImage {
     let (w, h) = (gray.width() as usize, gray.height() as usize);
     let mut out = vec![0u8; w * h];
     if w == 0 || h == 0 {
         return GrayImage::from_raw(w as u32, h as u32, out).unwrap();
     }
-    const K: f32 = 0.30; // 敏感度：越大越偏向保留淡墨迹
     const R: f32 = 128.0; // 标准差动态范围（8bit 灰度的一半）
     const SOFT: f32 = 14.0; // 软边界宽度（灰阶）
     const RADIUS: usize = 16; // 窗口半径，33×33 邻域
@@ -491,13 +502,103 @@ fn binarize(img: &RgbImage) -> GrayImage {
             let cnt = ycnt * ((xhi - xlo + 1) as f64);
             let m = hsum / cnt;
             let std = (hsq / cnt - m * m).max(0.0).sqrt() as f32;
-            let t = (m as f32) * (1.0 + K * (std / R - 1.0));
+            let t = (m as f32) * (1.0 + sensitivity * (std / R - 1.0));
             // 软边界：v 低于阈值渐变到黑，高于阈值渐变到白
             let alpha = ((src[y * w + x] as f32 - t) / SOFT + 0.5).clamp(0.0, 1.0);
             out_row[x] = (alpha * 255.0) as u8;
         }
     }
     GrayImage::from_raw(w as u32, h as u32, out).unwrap()
+}
+
+/// 黑字红章：比普通黑白更宽松地保留淡细线，抑制彩色边缘噪点并恢复印泥红色。
+fn bw_red(img: &RgbImage) -> RgbImage {
+    const MIN_RED_COMPONENT_PIXELS: usize = 12;
+    // 蓝绿色笔迹在红通道上通常比灰度亮度更显眼。
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w == 0 {
+        return RgbImage::new(img.width(), img.height());
+    }
+
+    let background = LowFreq::build(img, 360, 24.0, 3);
+    let red_channel = GrayImage::from_fn(img.width(), img.height(), |x, y| {
+        let paper_red = background.sample(x, y, 0).max(30.0);
+        let corrected = img.get_pixel(x, y)[0] as f32 * 243.0 / paper_red;
+        Luma([corrected.clamp(0.0, 255.0) as u8])
+    });
+    let binary = binarize_gray_with_sensitivity(&red_channel, 0.24);
+    let src = img.as_raw();
+    let mut red_mask = Vec::with_capacity((w * h) as usize);
+    for (index, pixel) in src.chunks_exact(3).enumerate() {
+        let x = (index % w) as u32;
+        let y = (index / w) as u32;
+        let paper_r = background.sample(x, y, 0);
+        let paper_g = background.sample(x, y, 1);
+        let paper_b = background.sample(x, y, 2);
+        let red_over_green =
+            (pixel[0] as f32 - pixel[1] as f32) - (paper_r - paper_g);
+        let red_over_blue =
+            (pixel[0] as f32 - pixel[2] as f32) - (paper_r - paper_b);
+        red_mask.push(
+            pixel[0] > 100
+                && pixel[0].saturating_sub(pixel[1]) >= 45
+                && pixel[0].saturating_sub(pixel[2]) >= 25
+                && red_over_green >= 45.0
+                && red_over_blue >= 30.0,
+        );
+    }
+    remove_small_red_components(&mut red_mask, w, h, MIN_RED_COMPONENT_PIXELS);
+
+    let mut out = vec![0u8; src.len()];
+    out.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
+        for x in 0..w {
+            if red_mask[y * w + x] {
+                row[x * 3] = 255;
+                row[x * 3 + 1] = 0;
+                row[x * 3 + 2] = 0;
+            } else {
+                let value = binary[(x as u32, y as u32)][0];
+                row[x * 3] = value;
+                row[x * 3 + 1] = value;
+                row[x * 3 + 2] = value;
+            }
+        }
+    });
+    RgbImage::from_raw(img.width(), img.height(), out).unwrap()
+}
+
+fn remove_small_red_components(mask: &mut [bool], width: usize, height: usize, min_size: usize) {
+    let mut visited = vec![false; mask.len()];
+    let mut pending = Vec::new();
+    let mut component = Vec::new();
+
+    for start in 0..mask.len() {
+        if !mask[start] || visited[start] {
+            continue;
+        }
+        pending.push(start);
+        visited[start] = true;
+        component.clear();
+        while let Some(index) = pending.pop() {
+            component.push(index);
+            let x = index % width;
+            let y = index / width;
+            for ny in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                    let neighbor = ny * width + nx;
+                    if mask[neighbor] && !visited[neighbor] {
+                        visited[neighbor] = true;
+                        pending.push(neighbor);
+                    }
+                }
+            }
+        }
+        if component.len() < min_size {
+            for index in component.drain(..) {
+                mask[index] = false;
+            }
+        }
+    }
 }
 
 /// 灰度（strong=false）/ 去阴影灰度增强（strong=true）

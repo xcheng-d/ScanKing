@@ -481,6 +481,7 @@ $("btn-doc-menu").onclick = () => {
     { label: "证件拼页（选两页合成 A4）", fn: startIdCard },
     { label: "批量旋转页面", fn: startBatchRotate },
     { label: "批量移动页面", fn: startBatchMove },
+    { label: "批量修改滤镜", fn: startBatchFilter },
     { label: "查看全部识别文本", fn: async () => {
         const t = await call("doc_ocr_text", { docId: currentDocId });
         t.trim() ? textSheet("识别文本", t) : toast("还没有已识别的页面");
@@ -513,23 +514,32 @@ function startBatchMove() {
   toast("滑动选择要移动的页面，然后使用底部移动按钮");
   refreshDoc();
 }
+function startBatchFilter() {
+  if (!currentDoc.pages.length) return toast("文档没有页面");
+  selectMode = "filter";
+  selected = [];
+  toast("滑动选择要修改滤镜的页面，然后使用底部按钮");
+  refreshDoc();
+}
 function stopPageSelectionDrag() {
   if (pageSelectionScrollFrame) cancelAnimationFrame(pageSelectionScrollFrame);
   pageSelectionScrollFrame = 0;
   pageSelectionDrag = null;
 }
 function isMultiPageSelectionMode() {
-  return selectMode === "rotate" || selectMode === "move";
+  return selectMode === "rotate" || selectMode === "move" || selectMode === "filter";
 }
 function updatePageSelectionActions() {
   const selectingForRotation = selectMode === "rotate";
   const selectingForMove = selectMode === "move";
-  const selectingPages = selectingForRotation || selectingForMove;
+  const selectingForFilter = selectMode === "filter";
+  const selectingPages = selectingForRotation || selectingForMove || selectingForFilter;
   $("page-grid").classList.toggle("selecting", selectingPages);
   if (!selectingPages) stopPageSelectionDrag();
   $("page-selection-actions").style.display = selectingPages ? "flex" : "none";
   $("btn-rotate-selected-ccw").style.display = selectingForRotation ? "" : "none";
   $("btn-rotate-selected-cw").style.display = selectingForRotation ? "" : "none";
+  $("btn-filter-selected").style.display = selectingForFilter ? "" : "none";
   $("btn-move-selected").style.display = selectingForMove ? "" : "none";
   $("btn-add-page").style.display = selectingPages ? "none" : "";
   $("btn-doc-ocr").style.display = selectingPages ? "none" : "";
@@ -704,6 +714,47 @@ async function rotateSelectedPages(direction) {
 }
 $("btn-rotate-selected-ccw").onclick = () => rotateSelectedPages(-1);
 $("btn-rotate-selected-cw").onclick = () => rotateSelectedPages(1);
+const BATCH_FILTERS = [
+  ["原图", "original"],
+  ["增强", "enhance"],
+  ["黑白", "bw"],
+  ["黑字红章", "bw_red"],
+  ["灰度", "gray"],
+  ["去阴影", "shadow"],
+];
+async function applyBatchFilter(filter) {
+  if (selectMode !== "filter") return;
+  if (!selected.length) return toast("请先选择页面");
+  const pageIds = [...selected];
+  const docId = currentDocId;
+  const label = BATCH_FILTERS.find((item) => item[1] === filter)?.[0] || filter;
+  loading(true, `正在将「${label}」应用到 ${pageIds.length} 页…`);
+  try {
+    await call("pages_set_filter", { docId, pageIds, filter });
+    if (currentDocId === docId) {
+      selectMode = null;
+      selected = [];
+      bust = Date.now();
+      await refreshDoc();
+    }
+    toast(`已将「${label}」应用到 ${pageIds.length} 页`);
+  } catch (error) {
+    console.error("批量修改滤镜失败：", error);
+    toast("批量修改未完成，部分页面可能已修改");
+    if (currentDocId === docId) await refreshDoc();
+  } finally {
+    loading(false);
+  }
+}
+function openBatchFilterMenu() {
+  if (selectMode !== "filter") return;
+  if (!selected.length) return toast("请先选择页面");
+  menuSheet("选择应用到所选页面的滤镜", BATCH_FILTERS.map(([label, filter]) => ({
+    label,
+    fn: () => applyBatchFilter(filter),
+  })));
+}
+$("btn-filter-selected").onclick = openBatchFilterMenu;
 async function movePagesToOtherDocument(pageIds) {
   if (!pageIds.length) return toast("请先选择页面");
   const sourceDocId = currentDocId;
@@ -1393,7 +1444,7 @@ const editor = {
   scale: 1,          // 原图 -> 画布
   ox: 0, oy: 0,      // 画布内偏移
   dragging: -1,
-  pendingFilter: "enhance",
+  pendingFilter: "bw_red",
 };
 let editorReturnView = "view-doc";
 let editorNavigating = false;

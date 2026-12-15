@@ -450,7 +450,7 @@ impl Store {
         let stage_start = Instant::now();
         let meta = PageMeta {
             id: page_id.clone(),
-            filter: "original".into(),
+            filter: "bw_red".into(),
             quad: None,
             rotation: 0,
             width,
@@ -863,6 +863,45 @@ impl Store {
         self.page_info(doc_id, page_id)
     }
 
+    pub fn set_filters(
+        &self,
+        doc_id: &str,
+        page_ids: &[String],
+        filter: &str,
+    ) -> Result<Vec<PageInfo>> {
+        if page_ids.is_empty() {
+            bail!("请选择要修改滤镜的页面");
+        }
+        let selected_filter = Filter::from_name(filter);
+        if selected_filter.name() != filter {
+            bail!("滤镜无效");
+        }
+        let requested: HashSet<&str> = page_ids.iter().map(String::as_str).collect();
+        if requested.len() != page_ids.len() {
+            bail!("页面列表包含重复项");
+        }
+
+        let doc = self.load_doc(doc_id)?;
+        let page_count = doc
+            .pages
+            .iter()
+            .filter(|page| requested.contains(page.id.as_str()))
+            .count();
+        if page_count != page_ids.len() {
+            bail!("页面不存在");
+        }
+        if doc.pages.iter().any(|page| {
+            requested.contains(page.id.as_str()) && page.processing
+        }) {
+            bail!("页面仍在处理中，暂时无法修改滤镜");
+        }
+
+        page_ids
+            .iter()
+            .map(|page_id| self.set_filter(doc_id, page_id, selected_filter.name()))
+            .collect()
+    }
+
     pub fn delete_page(&self, doc_id: &str, page_id: &str) -> Result<()> {
         let mut doc = self.load_doc(doc_id)?;
         doc.pages.retain(|p| p.id != page_id);
@@ -1099,7 +1138,7 @@ impl Store {
         save_jpeg(&preview, &pdir.join("preview.jpg"), 82)?;
         let meta = PageMeta {
             id: page_id.clone(),
-            filter: "original".into(),
+            filter: "bw_red".into(),
             quad: None,
             rotation: 0,
             width: composed.width(),

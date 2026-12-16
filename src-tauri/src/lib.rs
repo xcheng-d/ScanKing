@@ -169,6 +169,43 @@ async fn page_import(
     Ok(page)
 }
 
+/// 桌面端原生多选图片对话框：读取所选文件并 base64 返回，前端逐张走 page_import。
+/// 桌面 WebView2 对程序化触发隐藏 file input 兼容性差，改用原生对话框保证可靠弹出。
+#[tauri::command]
+async fn pick_images(app: tauri::AppHandle) -> CmdResult<Vec<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog()
+        .file()
+        .add_filter("图片", &["jpg", "jpeg", "png", "webp", "bmp"])
+        .pick_files(move |paths| {
+            let _ = tx.send(paths);
+        });
+    let paths = tauri::async_runtime::spawn_blocking(move || rx.recv())
+        .await
+        .map_err(err_str)?
+        .map_err(|_| "文件选择器通道异常".to_string())?;
+    let Some(paths) = paths else {
+        return Ok(Vec::new()); // 用户取消
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            let path = match p {
+                tauri_plugin_dialog::FilePath::Path(pb) => pb,
+                tauri_plugin_dialog::FilePath::Url(u) => {
+                    u.to_file_path().map_err(|_| "不支持的文件路径".to_string())?
+                }
+            };
+            let bytes = std::fs::read(&path).map_err(err_str)?;
+            out.push(base64::engine::general_purpose::STANDARD.encode(&bytes));
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(err_str)?
+}
+
 #[tauri::command]
 async fn page_redetect(
     state: tauri::State<'_, AppState>,
@@ -309,6 +346,8 @@ fn ensure_in_store(state: &AppState, path: &str) -> Result<std::path::PathBuf, S
     Ok(p)
 }
 
+// 仅 Android 原生分享/打开使用，其他平台不编译以避免 dead_code 警告
+#[cfg(target_os = "android")]
 fn mime_of(p: &std::path::Path) -> &'static str {
     if p.extension().map(|e| e == "pdf").unwrap_or(false) {
         "application/pdf"
@@ -599,6 +638,7 @@ pub fn run() {
             doc_set_tags,
             doc_delete,
             page_import,
+            pick_images,
             page_redetect,
             page_set_geometry,
             page_set_filter,

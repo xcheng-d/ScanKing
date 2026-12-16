@@ -103,8 +103,10 @@
         <span>完成</span>
       </div>
     </div>
-    <input type="file" id="file-gallery" accept="image/*" multiple style="display:none" />
-    <input type="file" id="file-camera" accept="image/*" capture="environment" style="display:none" />
+    <!-- 不能用 display:none：部分 Android WebView 会忽略对不可见 file input 的
+         程序化 click，导致相册/相机选择器不弹出 -->
+    <input type="file" id="file-gallery" accept="image/*" multiple style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;overflow:hidden" />
+    <input type="file" id="file-camera" accept="image/*" capture="environment" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;overflow:hidden" />
   </div>
 
   <!-- ============ 裁剪/滤镜编辑器 ============ -->

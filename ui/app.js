@@ -446,17 +446,20 @@ function updateProcessedPage(payload) {
 }
 
 const processedPageUpdates = new Map();
-const pageProcessingListener = window.__TAURI__.event.listen("scan-page-processed", ({ payload }) => {
-  if (payload.page?.processing_timings_ms) {
-    console.info("[ScanKing timing] background_processing", {
-      doc_id: payload.doc_id,
-      page_id: payload.page_id,
-      ...payload.page.processing_timings_ms,
-    });
-  }
-  updateProcessedPage(payload);
-});
-pageProcessingListener.catch((error) => console.error("无法监听页面处理事件：", error));
+// catch 直接接在 listen 上：失败时 promise 也 resolve，避免 importBlob 中
+// await 永久抛出导致每次导入都静默失败
+const pageProcessingListener = window.__TAURI__.event
+  .listen("scan-page-processed", ({ payload }) => {
+    if (payload.page?.processing_timings_ms) {
+      console.info("[ScanKing timing] background_processing", {
+        doc_id: payload.doc_id,
+        page_id: payload.page_id,
+        ...payload.page.processing_timings_ms,
+      });
+    }
+    updateProcessedPage(payload);
+  })
+  .catch((error) => console.error("无法监听页面处理事件：", error));
 
 $("btn-doc-back").onclick = () => backTo("view-library");
 $("doc-title").addEventListener("change", async (e) => {
@@ -1000,8 +1003,42 @@ $("btn-shutter").onclick = async () => {
    shutter.disabled = false;
  }
 };
-$("btn-gallery").onclick = () => $("file-gallery").click();
-$("btn-fallback-gallery").onclick = () => $("file-gallery").click();
+// 桌面 WebView2 对程序化触发隐藏 file input 兼容性差（点击可能不弹选择器），
+// 改用后端 pick_images 原生多选对话框；Android 保留 <input type=file>（系统 SAF 选择器）
+const isAndroid = /android/i.test(navigator.userAgent);
+function openGallery() {
+  if (isAndroid || !window.__TAURI__) {
+    $("file-gallery").click();
+    return;
+  }
+  importFromNativePicker();
+}
+async function importFromNativePicker() {
+  if (fileImportBatchActive || captureImportInProgress) {
+    toast("正在导入上一张照片，请稍候");
+    return;
+  }
+  fileImportBatchActive = true;
+  try {
+    const images = await call("pick_images"); // 用户取消时返回空数组
+    for (const data of images) {
+      try {
+        const blob = await (await fetch("data:image/jpeg;base64," + data)).blob();
+        await importBlob(blob);
+      } catch (error) {
+        console.error("导入照片失败：", error);
+        toast("导入照片失败：" + error);
+      }
+    }
+  } catch (error) {
+    console.error("打开文件选择器失败：", error);
+    toast("打开文件选择器失败：" + error);
+  } finally {
+    fileImportBatchActive = false;
+  }
+}
+$("btn-gallery").onclick = openGallery;
+$("btn-fallback-gallery").onclick = openGallery;
 $("btn-native-cam").onclick = () => $("file-camera").click();
 $("file-gallery").addEventListener("change", (e) => importFiles(e.target));
 $("file-camera").addEventListener("change", (e) => importFiles(e.target));
@@ -1009,11 +1046,19 @@ $("file-camera").addEventListener("change", (e) => importFiles(e.target));
 async function importFiles(input) {
   if (fileImportBatchActive || captureImportInProgress) {
     input.value = "";
+    toast("正在导入上一张照片，请稍候");
     return;
   }
   fileImportBatchActive = true;
   try {
-    for (const file of input.files) await importBlob(file);
+    for (const file of input.files) {
+      try {
+        await importBlob(file);
+      } catch (error) {
+        console.error("导入照片失败：", error);
+        toast("导入照片失败：" + error);
+      }
+    }
   } finally {
     input.value = "";
     fileImportBatchActive = false;
@@ -1094,7 +1139,7 @@ async function sharePdf(path) {
   } catch {}
 }
 async function openPdf(path) {
-  if (/android/i.test(navigator.userAgent)) {
+  if (isAndroid) {
     try { await call("open_file", { path }); } catch {}
   } else if (openerApi && openerApi.openPath) {
     try { await openerApi.openPath(path); } catch (e) { toast("无法打开：" + e); }

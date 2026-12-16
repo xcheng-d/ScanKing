@@ -373,6 +373,61 @@ fn guided_denoise(img: &RgbImage) -> RgbImage {
     RgbImage::from_raw(w as u32, h as u32, out).unwrap()
 }
 
+/// 灰度导向滤波去噪（自导向、边缘保持）：q = mean(a)·I + mean(b)，
+/// 平坦区 a→0 噪声被抹平，笔画边缘 a→1 保持锐利；1/2 分辨率上计算后双线性上采样。
+/// EPS 按输入信号的能量标定：暗度域纸面噪声方差通常远低于 150，笔画边缘远高于此。
+fn guided_denoise_gray(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+    const RADIUS: usize = 4;
+    const EPS: f32 = 150.0;
+    const SUB: usize = 2;
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let (sw, sh) = ((w / SUB).max(1), (h / SUB).max(1));
+    let small = downsample_gray(src, w, h, sw, sh);
+    let radius_small = (RADIUS / SUB).max(1);
+    let mean_i = box_mean(&small, sw, sh, radius_small);
+    let sq: Vec<f32> = small.iter().map(|v| v * v).collect();
+    let mean_sq = box_mean(&sq, sw, sh, radius_small);
+    let mut a = vec![0f32; sw * sh];
+    let mut b = vec![0f32; sw * sh];
+    for i in 0..sw * sh {
+        let m = mean_i[i];
+        let var = (mean_sq[i] - m * m).max(0.0);
+        a[i] = var / (var + EPS);
+        b[i] = (1.0 - a[i]) * m;
+    }
+    let mean_a = box_mean(&a, sw, sh, radius_small);
+    let mean_b = box_mean(&b, sw, sh, radius_small);
+    let a_up = upsample_bilinear(&mean_a, sw, sh, w, h);
+    let b_up = upsample_bilinear(&mean_b, sw, sh, w, h);
+    let mut out = vec![0f32; w * h];
+    for i in 0..w * h {
+        out[i] = a_up[i] * src[i] + b_up[i];
+    }
+    out
+}
+
+/// 灰度 USM 锐化：out = in + k·w·(in − blur)，5×5 盒式模糊作基底；
+/// 权重 w = d²/(d²+T²) 软门控：平坦区 |d| 小不施力（不放大残余底噪），
+/// 笔画边缘 |d| 大全力增强，增益有限不产生明显光晕。
+fn usm_sharpen_gray(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+    const RADIUS: usize = 2;
+    const K: f32 = 0.7;
+    const T: f32 = 4.0;
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let blur = box_mean(src, w, h, RADIUS);
+    let mut out = vec![0f32; w * h];
+    for i in 0..w * h {
+        let d = src[i] - blur[i];
+        let add = K * (d * d / (d * d + T * T)) * d;
+        out[i] = src[i] + add;
+    }
+    out
+}
+
 /// 面积均值降采样（灰度 f32）：每个目标像素取对应源矩形均值（按行并行）
 fn downsample_gray(src: &[f32], w: usize, h: usize, dw: usize, dh: usize) -> Vec<f32> {
     let mut out = vec![0f32; dw * dh];
@@ -511,51 +566,203 @@ fn binarize_gray_with_sensitivity(gray: &GrayImage, sensitivity: f32) -> GrayIma
     GrayImage::from_raw(w as u32, h as u32, out).unwrap()
 }
 
-/// 黑字红章：比普通黑白更宽松地保留淡细线，抑制彩色边缘噪点并恢复印泥红色。
+/// 黑字红章：背景归白、正文归黑、印章/红字保留红色（非红色印章命中不了红色判定，
+/// 只按文字灰度处理，不会被强制染红）。
+/// 关键：红色笔画在绿/蓝通道上远暗于纸面，若直接进入文字层会被 Sauvola 判成黑字，
+/// 形成"红字黑边/黑芯"。因此先用"相对局部纸面的归一化红度"提取红色核心区，
+/// 在构建文字暗度前就把红区（含 1px 过渡带）从暗度中剔除，红字不再参与二值化；
+/// 再以 2px 半透明红光晕覆盖抗锯齿/JPEG 软边，红字边缘干净无黑轮廓。
+/// 文字层管线：墨迹暗度 d = max_c(纸面_c − 像素_c) → 红区抑制 → 导向滤波去噪
+/// → P98 自适应增益拉伸 → 软门控 USM 锐化 → Sauvola 二值化。
+/// 红区判定 = 相对纸面的归一化红度 + 绝对红差，并用"紧邻更暗的中性文字像素"
+/// 排除黑字上的暗红色散；亮红印章即使压在黑字上也保留。连通域去噪滤除孤立
+/// 红噪点，面积阈值随分辨率放大。
 fn bw_red(img: &RgbImage) -> RgbImage {
-    const MIN_RED_COMPONENT_PIXELS: usize = 12;
-    // 蓝绿色笔迹在红通道上通常比灰度亮度更显眼。
+    const GAIN_MIN_DARK_PIXELS: usize = 8; // 暗像素少于此数视为无文字（纯噪点），不放大
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w == 0 {
         return RgbImage::new(img.width(), img.height());
     }
 
     let background = LowFreq::build(img, 360, 24.0, 3);
-    let red_channel = GrayImage::from_fn(img.width(), img.height(), |x, y| {
-        let paper_red = background.sample(x, y, 0).max(30.0);
-        let corrected = img.get_pixel(x, y)[0] as f32 * 243.0 / paper_red;
-        Luma([corrected.clamp(0.0, 255.0) as u8])
-    });
-    let binary = binarize_gray_with_sensitivity(&red_channel, 0.24);
     let src = img.as_raw();
-    let mut red_mask = Vec::with_capacity((w * h) as usize);
+    // 归一化红度：像素 R-G/R-B 与局部纸面 R-G/R-B 的差。
+    // 不受整体亮度/光照影响；深红字、印泥红均显著为正，灰黑字约为 0，粉纸本身≈0。
+    let mut red_rel = vec![0f32; w * h];
+    let mut raw_darkness = vec![0f32; w * h];
     for (index, pixel) in src.chunks_exact(3).enumerate() {
         let x = (index % w) as u32;
         let y = (index / w) as u32;
         let paper_r = background.sample(x, y, 0);
         let paper_g = background.sample(x, y, 1);
         let paper_b = background.sample(x, y, 2);
-        let red_over_green =
-            (pixel[0] as f32 - pixel[1] as f32) - (paper_r - paper_g);
-        let red_over_blue =
-            (pixel[0] as f32 - pixel[2] as f32) - (paper_r - paper_b);
-        red_mask.push(
-            pixel[0] > 100
-                && pixel[0].saturating_sub(pixel[1]) >= 45
-                && pixel[0].saturating_sub(pixel[2]) >= 25
-                && red_over_green >= 45.0
-                && red_over_blue >= 30.0,
-        );
+        let r = pixel[0] as f32;
+        let g = pixel[1] as f32;
+        let b = pixel[2] as f32;
+        let rg = (r - g) / r.max(1.0);
+        let paper_rg = (paper_r - paper_g) / paper_r.max(30.0);
+        // 只用 R-G：黑字上的暗红色散 R-G≈50 可用绝对红差排除，
+        // 而洋红印章 R-B 较小，不应因此被漏判；R-B 仅用作辅助参考不设硬门槛
+        red_rel[index] = rg - paper_rg;
+
+        let mut d = 0f32;
+        d = d.max(paper_r - r);
+        d = d.max(paper_g - g);
+        d = d.max(paper_b - b);
+        raw_darkness[index] = d.max(0.0);
     }
-    remove_small_red_components(&mut red_mask, w, h, MIN_RED_COMPONENT_PIXELS);
+
+    // 红色核心候选：归一化红度相对纸面判定，兼容深红标题与淡红印章；
+    // 绝对色差只需排除几乎中性的像素，避免漏掉蓝纸上的淡粉印章。
+    let mut candidate = vec![false; w * h];
+    for (index, pixel) in src.chunks_exact(3).enumerate() {
+        let r = pixel[0] as i32;
+        let g = pixel[1] as i32;
+        let b = pixel[2] as i32;
+        candidate[index] = r > 70
+            && (r - g) >= 25
+            && (r - b) >= 15
+            && red_rel[index] >= 0.18
+            && raw_darkness[index] >= 10.0;
+    }
+    // 排除黑字边缘的红色色散：候选像素若紧邻明显更暗的中性文字像素，则归为文字。
+    // 印章/红字贴着白纸或有色纸面（比自身更亮），不会被此规则误杀。
+    let mut red_mask = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let index = y * w + x;
+            if !candidate[index] {
+                continue;
+            }
+            let c_max = src[index * 3..index * 3 + 3].iter().copied().max().unwrap_or(0) as i32;
+            // 亮红印章即使压在黑字上也保留：暗色邻接排除只针对偏暗的文字色散
+            let mut near_dark_text = false;
+            'neighbors: for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    let ni = ny * w + nx;
+                    if ni == index || candidate[ni] {
+                        continue;
+                    }
+                    let n_max = src[ni * 3..ni * 3 + 3].iter().copied().max().unwrap_or(0) as i32;
+                    if c_max < 180 && red_rel[ni] < 0.10 && c_max - n_max >= 40 {
+                        near_dark_text = true;
+                        break 'neighbors;
+                    }
+                }
+            }
+            red_mask[index] = !near_dark_text;
+        }
+    }
+    // 先按连通域去掉孤立红噪点，再填内部压缩孔：两者都在抑制文字层之前完成，
+    // 避免噪点/孔洞在文字层留下白斑或黑斑
+    let min_component = ((w * h) / 150_000).clamp(12, 80);
+    remove_small_red_components(&mut red_mask, w, h, min_component);
+    fill_red_holes(&mut red_mask, w, h);
+
+    // 文字暗度：红区完全剔除；红区外 1px 且略带红色的过渡像素部分剔除，
+    // 防止 Sauvola 在红字边缘生成黑色描边。黑字笔画红度≈0，不受影响。
+    let mut suppress = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let index = y * w + x;
+            if !red_mask[index] {
+                continue;
+            }
+            suppress[index] = 1.0;
+            for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    let neighbor = ny * w + nx;
+                    if red_rel[neighbor] >= 0.12 {
+                        suppress[neighbor] = suppress[neighbor].max(0.7);
+                    }
+                }
+            }
+        }
+    }
+    let darkness: Vec<f32> = raw_darkness
+        .iter()
+        .zip(suppress.iter())
+        .map(|(d, s)| d * (1.0 - s))
+        .collect();
+
+    // 原始暗度域导向滤波去噪：平坦纸面噪声被抹平，笔画边缘方差大被保留
+    let denoised = guided_denoise_gray(&darkness, w, h);
+    // 自适应增益：以暗像素（d>4）的 P98 为典型笔画深度，映射到接近纯黑；
+    // 增益限幅 [1, 6]，正常对比文档≈1，浅蓝/浅灰油墨被放大数倍后清晰可辨
+    let mut hist = [0u32; 256];
+    for &d in &denoised {
+        if d > 4.0 {
+            hist[(d as usize).min(255)] += 1;
+        }
+    }
+    let dark_total: u32 = hist.iter().sum();
+    let gain = if (dark_total as usize) < GAIN_MIN_DARK_PIXELS {
+        1.0
+    } else {
+        let target = (dark_total as f32 * 0.98) as u32;
+        let mut acc = 0u32;
+        let mut p98 = 255usize;
+        for (v, &c) in hist.iter().enumerate() {
+            acc += c;
+            if acc >= target {
+                p98 = v;
+                break;
+            }
+        }
+        (235.0 / p98.max(1) as f32).clamp(1.0, 6.0)
+    };
+    let mut text_layer = vec![0f32; w * h];
+    for (i, &d) in denoised.iter().enumerate() {
+        text_layer[i] = (255.0 - d * gain).clamp(0.0, 255.0);
+    }
+    // 软门控 USM：笔画边缘（差异大）全力锐化，平坦区残余底噪（差异小）不放大
+    let sharpened = usm_sharpen_gray(&text_layer, w, h);
+    let gray = GrayImage::from_fn(w as u32, h as u32, |x, y| {
+        Luma([sharpened[y as usize * w + x as usize].clamp(0.0, 255.0) as u8])
+    });
+    let binary = binarize_gray_with_sensitivity(&gray, 0.24);
+    // 向外 2px 半透明红光晕：覆盖红字抗锯齿/JPEG 软边，按相对纸面的归一化红度
+    // 混合白底，消除黑色描边且保持边缘锐利；黑字笔画红度≈0，不会被引成红色。
+    let mut red_halo = vec![0u8; w * h]; // 0 = 非光晕，否则为红色 alpha
+    for y in 0..h {
+        for x in 0..w {
+            let index = y * w + x;
+            if red_mask[index] || red_rel[index] < 0.18 {
+                continue;
+            }
+            let ylo = y.saturating_sub(2);
+            let yhi = (y + 2).min(h - 1);
+            let xlo = x.saturating_sub(2);
+            let xhi = (x + 2).min(w - 1);
+            let mut near_red = false;
+            'outer: for ny in ylo..=yhi {
+                for nx in xlo..=xhi {
+                    if red_mask[ny * w + nx] {
+                        near_red = true;
+                        break 'outer;
+                    }
+                }
+            }
+            if near_red {
+                red_halo[index] =
+                    (((red_rel[index] - 0.18) / 0.25) * 210.0).clamp(40.0, 210.0) as u8;
+            }
+        }
+    }
 
     let mut out = vec![0u8; src.len()];
     out.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
         for x in 0..w {
-            if red_mask[y * w + x] {
+            let index = y * w + x;
+            if red_mask[index] {
                 row[x * 3] = 255;
                 row[x * 3 + 1] = 0;
                 row[x * 3 + 2] = 0;
+            } else if red_halo[index] > 0 {
+                let alpha = red_halo[index];
+                row[x * 3] = 255;
+                row[x * 3 + 1] = 255 - alpha;
+                row[x * 3 + 2] = 255 - alpha;
             } else {
                 let value = binary[(x as u32, y as u32)][0];
                 row[x * 3] = value;
@@ -565,6 +772,30 @@ fn bw_red(img: &RgbImage) -> RgbImage {
         }
     });
     RgbImage::from_raw(img.width(), img.height(), out).unwrap()
+}
+
+/// 红章掩码内部填孔：非红像素若 8 邻域中至少 6 个属于红章，则补入掩码
+fn fill_red_holes(mask: &mut [bool], width: usize, height: usize) {
+    let orig = mask.to_vec();
+    for y in 0..height {
+        for x in 0..width {
+            let index = y * width + x;
+            if orig[index] {
+                continue;
+            }
+            let mut neighbors = 0u32;
+            for ny in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                    if (ny != y || nx != x) && orig[ny * width + nx] {
+                        neighbors += 1;
+                    }
+                }
+            }
+            if neighbors >= 6 {
+                mask[index] = true;
+            }
+        }
+    }
 }
 
 fn remove_small_red_components(mask: &mut [bool], width: usize, height: usize, min_size: usize) {

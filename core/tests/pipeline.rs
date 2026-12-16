@@ -306,6 +306,85 @@ fn test_bw_red_preserves_faint_lines_and_red_stamps() {
 }
 
 #[test]
+fn test_bw_red_no_red_bleed_and_colored_background_contrast() {
+    // 问题一：文字笔画的暗红色色散（成片、超过连通域去噪阈值）不应被染成红色
+    let mut fringed = image::RgbImage::from_pixel(65, 65, image::Rgb([255, 255, 255]));
+    for x in 10..55 {
+        fringed.put_pixel(x, 32, image::Rgb([60, 60, 60]));
+    }
+    for y in 31..35 {
+        for x in 20..24 {
+            fringed.put_pixel(x, y, image::Rgb([150, 100, 100]));
+        }
+    }
+    let cleaned = apply_filter(&fringed, Filter::BwRed);
+    let p = cleaned.get_pixel(22, 32);
+    assert_eq!(p[0], p[1], "文字上的暗红色色散不应残留红色: {:?}", p);
+    assert_eq!(p[1], p[2]);
+    assert!(p[0] < 120, "文字笔画应保持为深色: {:?}", p);
+
+    // 问题二：绿色背景纸上的紫色字迹，红通道对比度低但绿色通道差异大，
+    // 最暗通道归一化后应能把文字从彩色背景中分离出来
+    let mut green_paper = image::RgbImage::from_pixel(65, 65, image::Rgb([200, 228, 205]));
+    for x in 10..55 {
+        green_paper.put_pixel(x, 32, image::Rgb([150, 105, 160]));
+    }
+    let filtered = apply_filter(&green_paper, Filter::BwRed);
+    assert!(
+        filtered.get_pixel(20, 32)[0] < 120,
+        "彩色背景上的文字应清晰变黑: {:?}",
+        filtered.get_pixel(20, 32)
+    );
+    assert!(
+        filtered.get_pixel(5, 5)[0] > 200,
+        "绿色纸面应归一为白色: {:?}",
+        filtered.get_pixel(5, 5)
+    );
+    let paper_px = filtered.get_pixel(5, 5);
+    assert_eq!(paper_px[0], paper_px[1], "绿色纸面不能被误判为印章");
+    assert_eq!(paper_px[1], paper_px[2]);
+}
+
+#[test]
+fn test_bw_red_no_black_edge_around_dark_red_text() {
+    // 深红标题笔画在绿/蓝通道上远暗于纸面，旧算法会把它当黑字，产生黑边/黑芯
+    let mut img = image::RgbImage::from_pixel(81, 81, image::Rgb([255, 255, 255]));
+    for y in 28..52 {
+        for x in 14..67 {
+            let edge = x < 16 || x >= 65 || y < 30 || y >= 50;
+            let color = if edge {
+                image::Rgb([205, 150, 150]) // 抗锯齿浅红过渡带
+            } else {
+                image::Rgb([145, 48, 48])   // 深红墨迹
+            };
+            img.put_pixel(x, y, color);
+        }
+    }
+    let out = apply_filter(&img, Filter::BwRed);
+
+    assert_eq!(
+        out.get_pixel(40, 40),
+        &image::Rgb([255, 0, 0]),
+        "深红文字核心应保持纯红"
+    );
+    // 核心外 1px 的浅红过渡带：必须偏红且不能出现黑色描边
+    for y in 30..50 {
+        for x in [15usize, 65] {
+            let p = out.get_pixel(x as u32, y);
+            assert!(p[0] > p[1], "红字边缘应偏红: {:?}", p);
+            assert!(p[0] > 200, "红字边缘不能出现黑色轮廓: {:?}", p);
+        }
+    }
+    // 笔画内部不能有被误判成黑字的像素
+    for y in 31..49 {
+        for x in 17..64 {
+            let p = out.get_pixel(x, y);
+            assert_eq!(p[0], 255, "红字内部不应残留黑色像素: {:?}", p);
+        }
+    }
+}
+
+#[test]
 fn test_store_full_workflow() {
     let root = std::env::temp_dir().join(format!("sk_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

@@ -1,15 +1,25 @@
-//! 调试工具：对指定图片跑黑字红章滤镜，输出结果并打印清晰度指标。
-//! 用法: cargo run -p scanking-core --example bwred_debug -- <输入.jpg> <输出.png>
-use scanking_core::filters::{apply_filter, Filter};
+//! 调试工具：对指定图片跑黑白/黑字红章滤镜，输出结果并打印清晰度指标。
+//! 用法: cargo run -p scanking-core --example bwred_debug -- <输入.jpg> <输出.png> [bw[:soft|classic|high]|bw_red]
+use scanking_core::filters::{apply_filter_with_params, BwParams, Filter};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let input = args.get(1).expect("缺少输入图片路径");
     let output = args.get(2).expect("缺少输出图片路径");
+    let spec = args.get(3).map(String::as_str).unwrap_or("bw_red");
+    let mut parts = spec.split(':');
+    let filter = match parts.next().unwrap_or("bw_red") {
+        "bw" => Filter::Bw,
+        _ => Filter::BwRed,
+    };
+    let params = parts
+        .next()
+        .and_then(BwParams::from_preset)
+        .unwrap_or_default();
     let img = image::open(input).expect("无法打开输入图片").to_rgb8();
-    println!("输入尺寸: {}x{}", img.width(), img.height());
+    println!("输入尺寸: {}x{}  滤镜: {}", img.width(), img.height(), filter.name());
 
-    let out = apply_filter(&img, Filter::BwRed);
+    let out = apply_filter_with_params(&img, filter, params);
     out.save(output).expect("保存失败");
 
     // ---- 清晰度指标（仅统计非红章像素）----

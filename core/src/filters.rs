@@ -41,11 +41,58 @@ impl Filter {
     }
 }
 
+/// 黑白滤镜的可调参数，三个维度均为 -50..=50，0 表示经典档。
+/// 这些参数只影响 Filter::Bw，其它滤镜保持原有观感。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BwParams {
+    /// 对比度：负值柔和（保留灰阶过渡），正值锐利（强化黑白分离）
+    pub contrast: i32,
+    /// 亮度：正值提亮纸面、减少黑斑；负值加浓文字
+    pub brightness: i32,
+    /// 颗粒感：负值加强降噪（更干净），正值保留更多纸纹与细节
+    pub grain: i32,
+}
+
+impl Default for BwParams {
+    fn default() -> Self {
+        Self::classic()
+    }
+}
+
+impl BwParams {
+    pub const fn classic() -> Self {
+        Self { contrast: 0, brightness: 0, grain: 0 }
+    }
+    pub const fn soft() -> Self {
+        Self { contrast: -20, brightness: 10, grain: -30 }
+    }
+    pub const fn high_contrast() -> Self {
+        Self { contrast: 30, brightness: 0, grain: 10 }
+    }
+    pub fn from_preset(name: &str) -> Option<Self> {
+        match name {
+            "soft" => Some(Self::soft()),
+            "classic" | "" => Some(Self::classic()),
+            "high" | "high_contrast" => Some(Self::high_contrast()),
+            _ => None,
+        }
+    }
+    pub fn clamp(self) -> Self {
+        let c = |v: i32| v.clamp(-50, 50);
+        Self { contrast: c(self.contrast), brightness: c(self.brightness), grain: c(self.grain) }
+    }
+}
+
 pub fn apply_filter(img: &RgbImage, f: Filter) -> RgbImage {
+    apply_filter_with_params(img, f, BwParams::default())
+}
+
+/// 带参数的滤镜入口：BwParams 只作用于黑白滤镜，兼容旧调用。
+pub fn apply_filter_with_params(img: &RgbImage, f: Filter, params: BwParams) -> RgbImage {
     match f {
         Filter::Original => img.clone(),
         Filter::Enhance => enhance(img),
-        Filter::Bw => gray_to_rgb(&binarize(img)),
+        Filter::Bw => gray_to_rgb(&bw_document(img, params.clamp())),
         Filter::BwRed => bw_red(img),
         Filter::Gray => gray_to_rgb(&shadow_gray(img, false)),
         Filter::Shadow => gray_to_rgb(&shadow_gray(img, true)),
@@ -376,16 +423,23 @@ fn guided_denoise(img: &RgbImage) -> RgbImage {
 /// 灰度导向滤波去噪（自导向、边缘保持）：q = mean(a)·I + mean(b)，
 /// 平坦区 a→0 噪声被抹平，笔画边缘 a→1 保持锐利；1/2 分辨率上计算后双线性上采样。
 /// EPS 按输入信号的能量标定：暗度域纸面噪声方差通常远低于 150，笔画边缘远高于此。
-fn guided_denoise_gray(src: &[f32], w: usize, h: usize) -> Vec<f32> {
-    const RADIUS: usize = 4;
-    const EPS: f32 = 150.0;
-    const SUB: usize = 2;
+fn guided_denoise_gray_with(
+    src: &[f32],
+    w: usize,
+    h: usize,
+    radius: usize,
+    eps: f32,
+    sub: usize,
+) -> Vec<f32> {
+    let radius = radius.max(1);
+    let eps = eps.max(1.0);
+    let sub = sub.clamp(1, 4);
     if w == 0 || h == 0 {
         return Vec::new();
     }
-    let (sw, sh) = ((w / SUB).max(1), (h / SUB).max(1));
+    let (sw, sh) = ((w / sub).max(1), (h / sub).max(1));
     let small = downsample_gray(src, w, h, sw, sh);
-    let radius_small = (RADIUS / SUB).max(1);
+    let radius_small = (radius / sub).max(1);
     let mean_i = box_mean(&small, sw, sh, radius_small);
     let sq: Vec<f32> = small.iter().map(|v| v * v).collect();
     let mean_sq = box_mean(&sq, sw, sh, radius_small);
@@ -394,7 +448,7 @@ fn guided_denoise_gray(src: &[f32], w: usize, h: usize) -> Vec<f32> {
     for i in 0..sw * sh {
         let m = mean_i[i];
         let var = (mean_sq[i] - m * m).max(0.0);
-        a[i] = var / (var + EPS);
+        a[i] = var / (var + eps);
         b[i] = (1.0 - a[i]) * m;
     }
     let mean_a = box_mean(&a, sw, sh, radius_small);
@@ -411,18 +465,24 @@ fn guided_denoise_gray(src: &[f32], w: usize, h: usize) -> Vec<f32> {
 /// 灰度 USM 锐化：out = in + k·w·(in − blur)，5×5 盒式模糊作基底；
 /// 权重 w = d²/(d²+T²) 软门控：平坦区 |d| 小不施力（不放大残余底噪），
 /// 笔画边缘 |d| 大全力增强，增益有限不产生明显光晕。
-fn usm_sharpen_gray(src: &[f32], w: usize, h: usize) -> Vec<f32> {
-    const RADIUS: usize = 2;
-    const K: f32 = 0.7;
-    const T: f32 = 4.0;
+fn usm_sharpen_gray_with(
+    src: &[f32],
+    w: usize,
+    h: usize,
+    radius: usize,
+    k: f32,
+    t: f32,
+) -> Vec<f32> {
+    let radius = radius.max(1);
+    let t = t.max(0.5);
     if w == 0 || h == 0 {
         return Vec::new();
     }
-    let blur = box_mean(src, w, h, RADIUS);
+    let blur = box_mean(src, w, h, radius);
     let mut out = vec![0f32; w * h];
     for i in 0..w * h {
         let d = src[i] - blur[i];
-        let add = K * (d * d / (d * d + T * T)) * d;
+        let add = k * (d * d / (d * d + t * t)) * d;
         out[i] = src[i] + add;
     }
     out
@@ -478,26 +538,227 @@ fn upsample_bilinear(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) ->
     out
 }
 
-/// 黑白文档：Sauvola 局部二值化。
-/// T = m·(1 + k·(σ/R − 1))，均值 m 与标准差 σ 用滑动窗口和 O(N) 求出（无积分图大内存开销）。
-/// 相比单阈值，对不均匀光照 + 低对比铅笔字更鲁棒；阈值附近 SOFT 灰度过渡形成软边界，消除锯齿。
-fn binarize(img: &RgbImage) -> GrayImage {
-    binarize_with_sensitivity(img, 0.30)
+/// 移除二值图中的紧凑小黑斑：8 邻域连通域像素数 < min_size 且包围盒边长 ≤ max_extent。
+/// 细长笔画/标点即使像素数少也不会被删（包围盒至少一维很长），背景噪点则被清除。
+fn remove_small_dark_components(gray: &mut GrayImage, min_size: usize, max_extent: usize) {
+    let (w, h) = (gray.width() as usize, gray.height() as usize);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let is_dark = |v: u8| v < 128;
+    let mut visited = vec![false; w * h];
+    let mut queue = Vec::new();
+    let mut component = Vec::new();
+    for start in 0..w * h {
+        if visited[start] || !is_dark(gray.as_raw()[start]) {
+            continue;
+        }
+        queue.clear();
+        component.clear();
+        queue.push(start);
+        visited[start] = true;
+        let mut min_x = w;
+        let mut max_x = 0usize;
+        let mut min_y = h;
+        let mut max_y = 0usize;
+        while let Some(index) = queue.pop() {
+            component.push(index);
+            let x = index % w;
+            let y = index / w;
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    let neighbor = ny as usize * w + nx as usize;
+                    if !visited[neighbor] && is_dark(gray.as_raw()[neighbor]) {
+                        visited[neighbor] = true;
+                        queue.push(neighbor);
+                    }
+                }
+            }
+        }
+        let extent = (max_x - min_x + 1).max(max_y - min_y + 1);
+        if component.len() < min_size && extent <= max_extent {
+            let raw: &mut [u8] = gray.as_mut();
+            for &index in &component {
+                raw[index] = 255;
+            }
+        }
+    }
 }
 
-fn binarize_with_sensitivity(img: &RgbImage, sensitivity: f32) -> GrayImage {
-    let gray = imageops::grayscale(img);
-    binarize_gray_with_sensitivity(&gray, sensitivity)
+/// 文档滤镜的派生参数：把用户的对比度/亮度/颗粒感映射为各阶段的具体系数。
+#[derive(Debug, Clone, Copy)]
+struct DocumentTuning {
+    denoise_radius: usize,
+    denoise_eps: f32,
+    denoise_sub: usize,
+    detail_floor: f32,
+    gain_percentile: f32,
+    gain_max: f32,
+    usm_radius: usize,
+    usm_k: f32,
+    usm_t: f32,
+    contrast: f32,
+    threshold_bias: f32,
+    soft_width: f32,
+    speckle_min: usize,
+    speckle_extent: usize,
+}
+
+impl DocumentTuning {
+    fn bw_red() -> Self {
+        Self {
+            denoise_radius: 4, denoise_eps: 150.0, denoise_sub: 2,
+            detail_floor: 8.0, gain_percentile: 0.98, gain_max: 6.0,
+            usm_radius: 2, usm_k: 0.7, usm_t: 4.0,
+            contrast: 1.0, threshold_bias: 0.0, soft_width: 14.0,
+            speckle_min: 6, speckle_extent: 4,
+        }
+    }
+
+    fn bw(params: BwParams) -> Self {
+        let p = params.clamp();
+        let c = p.contrast as f32 / 50.0;   // -1..1
+        let b = p.brightness as f32 / 50.0; // -1..1
+        let g = p.grain as f32 / 50.0;      // -1 降噪，+1 保细节
+        Self {
+            denoise_radius: 4,
+            denoise_eps: (150.0 - g * 70.0).clamp(80.0, 220.0),
+            denoise_sub: 2,
+            detail_floor: (8.0 - g * 3.5).clamp(4.0, 12.0),
+            gain_percentile: (0.80 - g * 0.07).clamp(0.65, 0.95),
+            gain_max: (6.0 + g).clamp(4.0, 8.0),
+            usm_radius: 2,
+            usm_k: (0.70 + g * 0.14).clamp(0.5, 0.9),
+            usm_t: (4.0 - g * 2.5).clamp(1.5, 7.0),
+            contrast: 1.0 + c * 0.45,
+            threshold_bias: -b * 28.0,
+            soft_width: (14.0 - c * 4.0).clamp(9.0, 19.0),
+            speckle_min: ((6.0 - g * 3.0).round() as usize).clamp(4, 10),
+            speckle_extent: ((4.0 - g * 1.5).round() as usize).clamp(3, 6),
+        }
+    }
+}
+
+/// 从墨迹暗度构建用于 Sauvola 的灰度文字层：
+/// 导向滤波去噪 → 细节保底 → 分位数自适应增益 → 对比度拉伸 → 软门控 USM。
+/// suppress 为红字抑制权重：普通黑白滤镜传 None；bw_red 传红区权重避免红字进文字层。
+fn prepare_document_gray(
+    raw_darkness: &[f32],
+    suppress: Option<&[f32]>,
+    w: usize,
+    h: usize,
+    tuning: DocumentTuning,
+) -> GrayImage {
+    const GAIN_MIN_DARK_PIXELS: usize = 8;
+    if w == 0 || h == 0 || raw_darkness.len() != w * h {
+        return GrayImage::new(w as u32, h as u32);
+    }
+    let darkness: Vec<f32> = match suppress {
+        Some(s) if s.len() == w * h => raw_darkness
+            .iter()
+            .zip(s.iter())
+            .map(|(d, v)| d * (1.0 - v))
+            .collect(),
+        _ => raw_darkness.to_vec(),
+    };
+    let mut denoised = guided_denoise_gray_with(
+        &darkness, w, h, tuning.denoise_radius, tuning.denoise_eps, tuning.denoise_sub,
+    );
+    // 细节保底：1px 细笔画在降采样时会被抹淡，按颗粒感档位补回 raw−floor。
+    for (d, raw) in denoised.iter_mut().zip(darkness.iter()) {
+        *d = d.max(*raw - tuning.detail_floor);
+    }
+    let mut hist = [0u32; 256];
+    for &d in &denoised {
+        if d > 4.0 {
+            hist[(d as usize).min(255)] += 1;
+        }
+    }
+    let dark_total: u32 = hist.iter().sum();
+    let gain = if (dark_total as usize) < GAIN_MIN_DARK_PIXELS {
+        1.0
+    } else {
+        let target = (dark_total as f32 * tuning.gain_percentile) as u32;
+        let mut acc = 0u32;
+        let mut percentile = 255usize;
+        for (v, &c) in hist.iter().enumerate() {
+            acc += c;
+            if acc >= target {
+                percentile = v;
+                break;
+            }
+        }
+        (235.0 / percentile.max(1) as f32).clamp(1.0, tuning.gain_max)
+    };
+    let mut text_layer = vec![0f32; w * h];
+    for (i, &d) in denoised.iter().enumerate() {
+        let base = (255.0 - d * gain).clamp(0.0, 255.0);
+        text_layer[i] = ((base - 128.0) * tuning.contrast + 128.0).clamp(0.0, 255.0);
+    }
+    let sharpened = usm_sharpen_gray_with(
+        &text_layer, w, h, tuning.usm_radius, tuning.usm_k, tuning.usm_t,
+    );
+    GrayImage::from_fn(w as u32, h as u32, |x, y| {
+        Luma([sharpened[y as usize * w + x as usize].clamp(0.0, 255.0) as u8])
+    })
+}
+
+/// 黑白文档：白底黑字、高对比。复用 bw_red 的暗度管线但不做红区抑制，
+/// 任意墨色只要在一个通道上暗于局部纸面即可成像；三个参数只改变观感，
+/// 不改几何与裁剪，边缘仍然由 Sauvola + 软门控 USM 处理，不会额外失真。
+fn bw_document(img: &RgbImage, params: BwParams) -> GrayImage {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w == 0 || h == 0 {
+        return GrayImage::new(img.width(), img.height());
+    }
+    let tuning = DocumentTuning::bw(params);
+    let background = LowFreq::build(img, 360, 24.0, 3);
+    let src = img.as_raw();
+    let mut raw_darkness = vec![0f32; w * h];
+    for (index, pixel) in src.chunks_exact(3).enumerate() {
+        let x = (index % w) as u32;
+        let y = (index / w) as u32;
+        let mut d = 0f32;
+        for c in 0..3 {
+            d = d.max(background.sample(x, y, c) - pixel[c] as f32);
+        }
+        raw_darkness[index] = d.max(0.0);
+    }
+    let gray = prepare_document_gray(&raw_darkness, None, w, h, tuning);
+    let mut binary = binarize_gray_with_tuning(&gray, 0.26, tuning.threshold_bias, tuning.soft_width);
+    remove_small_dark_components(&mut binary, tuning.speckle_min, tuning.speckle_extent);
+    binary
 }
 
 fn binarize_gray_with_sensitivity(gray: &GrayImage, sensitivity: f32) -> GrayImage {
+    binarize_gray_with_tuning(gray, sensitivity, 0.0, 14.0)
+}
+
+fn binarize_gray_with_tuning(
+    gray: &GrayImage,
+    sensitivity: f32,
+    threshold_bias: f32,
+    soft: f32,
+) -> GrayImage {
     let (w, h) = (gray.width() as usize, gray.height() as usize);
     let mut out = vec![0u8; w * h];
     if w == 0 || h == 0 {
         return GrayImage::from_raw(w as u32, h as u32, out).unwrap();
     }
     const R: f32 = 128.0; // 标准差动态范围（8bit 灰度的一半）
-    const SOFT: f32 = 14.0; // 软边界宽度（灰阶）
+    let soft = soft.max(3.0); // 软边界宽度（灰阶）
     const RADIUS: usize = 16; // 窗口半径，33×33 邻域
     let src = gray.as_raw();
     // 每列在垂直窗口 [y−r, y+r] 内的和与平方和，随行滑动增量维护
@@ -557,9 +818,9 @@ fn binarize_gray_with_sensitivity(gray: &GrayImage, sensitivity: f32) -> GrayIma
             let cnt = ycnt * ((xhi - xlo + 1) as f64);
             let m = hsum / cnt;
             let std = (hsq / cnt - m * m).max(0.0).sqrt() as f32;
-            let t = (m as f32) * (1.0 + sensitivity * (std / R - 1.0));
+            let t = (m as f32) * (1.0 + sensitivity * (std / R - 1.0)) + threshold_bias;
             // 软边界：v 低于阈值渐变到黑，高于阈值渐变到白
-            let alpha = ((src[y * w + x] as f32 - t) / SOFT + 0.5).clamp(0.0, 1.0);
+            let alpha = ((src[y * w + x] as f32 - t) / soft + 0.5).clamp(0.0, 1.0);
             out_row[x] = (alpha * 255.0) as u8;
         }
     }
@@ -578,7 +839,6 @@ fn binarize_gray_with_sensitivity(gray: &GrayImage, sensitivity: f32) -> GrayIma
 /// 排除黑字上的暗红色散；亮红印章即使压在黑字上也保留。连通域去噪滤除孤立
 /// 红噪点，面积阈值随分辨率放大。
 fn bw_red(img: &RgbImage) -> RgbImage {
-    const GAIN_MIN_DARK_PIXELS: usize = 8; // 暗像素少于此数视为无文字（纯噪点），不放大
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w == 0 {
         return RgbImage::new(img.width(), img.height());
@@ -679,47 +939,9 @@ fn bw_red(img: &RgbImage) -> RgbImage {
             }
         }
     }
-    let darkness: Vec<f32> = raw_darkness
-        .iter()
-        .zip(suppress.iter())
-        .map(|(d, s)| d * (1.0 - s))
-        .collect();
-
-    // 原始暗度域导向滤波去噪：平坦纸面噪声被抹平，笔画边缘方差大被保留
-    let denoised = guided_denoise_gray(&darkness, w, h);
-    // 自适应增益：以暗像素（d>4）的 P98 为典型笔画深度，映射到接近纯黑；
-    // 增益限幅 [1, 6]，正常对比文档≈1，浅蓝/浅灰油墨被放大数倍后清晰可辨
-    let mut hist = [0u32; 256];
-    for &d in &denoised {
-        if d > 4.0 {
-            hist[(d as usize).min(255)] += 1;
-        }
-    }
-    let dark_total: u32 = hist.iter().sum();
-    let gain = if (dark_total as usize) < GAIN_MIN_DARK_PIXELS {
-        1.0
-    } else {
-        let target = (dark_total as f32 * 0.98) as u32;
-        let mut acc = 0u32;
-        let mut p98 = 255usize;
-        for (v, &c) in hist.iter().enumerate() {
-            acc += c;
-            if acc >= target {
-                p98 = v;
-                break;
-            }
-        }
-        (235.0 / p98.max(1) as f32).clamp(1.0, 6.0)
-    };
-    let mut text_layer = vec![0f32; w * h];
-    for (i, &d) in denoised.iter().enumerate() {
-        text_layer[i] = (255.0 - d * gain).clamp(0.0, 255.0);
-    }
-    // 软门控 USM：笔画边缘（差异大）全力锐化，平坦区残余底噪（差异小）不放大
-    let sharpened = usm_sharpen_gray(&text_layer, w, h);
-    let gray = GrayImage::from_fn(w as u32, h as u32, |x, y| {
-        Luma([sharpened[y as usize * w + x as usize].clamp(0.0, 255.0) as u8])
-    });
+    let gray = prepare_document_gray(
+        &raw_darkness, Some(&suppress), w, h, DocumentTuning::bw_red(),
+    );
     let binary = binarize_gray_with_sensitivity(&gray, 0.24);
     // 向外 2px 半透明红光晕：覆盖红字抗锯齿/JPEG 软边，按相对纸面的归一化红度
     // 混合白底，消除黑色描边且保持边缘锐利；黑字笔画红度≈0，不会被引成红色。

@@ -4,6 +4,7 @@
 mod android;
 
 use base64::Engine;
+use scanking_core::filters::BwParams;
 use scanking_core::store::{DocMeta, DocSummary, PageInfo, Store};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -28,6 +29,14 @@ fn err_str<E: std::fmt::Display>(e: E) -> String {
 struct DocDetail {
     meta: DocMeta,
     pages: Vec<PageInfo>,
+}
+
+#[derive(Serialize)]
+struct FilterPreview {
+    /// 未滤镜的矫正图（base64 JPEG）
+    original: String,
+    /// 应用当前滤镜/参数后的预览图（base64 JPEG）
+    filtered: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -177,7 +186,7 @@ async fn pick_images(app: tauri::AppHandle) -> CmdResult<Vec<String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     app.dialog()
         .file()
-        .add_filter("图片", &["jpg", "jpeg", "png", "webp", "bmp"])
+        .add_filter("图片", &["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "gif"])
         .pick_files(move |paths| {
             let _ = tx.send(paths);
         });
@@ -240,10 +249,36 @@ async fn page_set_filter(
     doc_id: String,
     page_id: String,
     filter: String,
+    params: Option<BwParams>,
 ) -> CmdResult<PageInfo> {
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        store.set_filter(&doc_id, &page_id, &filter).map_err(err_str)
+        store
+            .set_filter_with_params(&doc_id, &page_id, &filter, params)
+            .map_err(err_str)
+    })
+    .await
+    .map_err(err_str)?
+}
+
+#[tauri::command]
+async fn page_preview_filter(
+    state: tauri::State<'_, AppState>,
+    doc_id: String,
+    page_id: String,
+    filter: String,
+    params: Option<BwParams>,
+) -> CmdResult<FilterPreview> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (original, filtered) = store
+            .preview_filter(&doc_id, &page_id, &filter, params.unwrap_or_default())
+            .map_err(err_str)?;
+        let engine = base64::engine::general_purpose::STANDARD;
+        Ok(FilterPreview {
+            original: engine.encode(original),
+            filtered: engine.encode(filtered),
+        })
     })
     .await
     .map_err(err_str)?
@@ -642,6 +677,7 @@ pub fn run() {
             page_redetect,
             page_set_geometry,
             page_set_filter,
+            page_preview_filter,
             pages_set_filter,
             page_delete,
             pages_move,

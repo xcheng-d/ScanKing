@@ -12,7 +12,7 @@
 //!   exports/*.pdf
 
 use crate::detect;
-use crate::filters::{apply_filter, Filter};
+use crate::filters::{apply_filter_with_params, BwParams, Filter};
 use crate::geometry::{warp_quad, Pt};
 use crate::idcard;
 use crate::pdf::{build_pdf, PageMode, PdfPage};
@@ -47,6 +47,9 @@ pub struct PageMeta {
     pub ocr_done: bool,
     #[serde(default)]
     pub processing: bool,
+    /// 黑白滤镜参数；旧页面缺省为经典档，仅对 filter=bw 生效
+    #[serde(default)]
+    pub bw_params: Option<BwParams>,
     #[serde(default)]
     pub detection_confidence: Option<f32>,
     /// 清晰度评分（Laplacian 方差），低于 quality::BLURRY_THRESHOLD 提示拍糊
@@ -457,6 +460,7 @@ impl Store {
             height,
             ocr_done: false,
             processing: true,
+            bw_params: None,
             detection_confidence: None,
             sharpness: None,
         };
@@ -680,6 +684,7 @@ impl Store {
         let work_path = pdir.join("work.jpg");
         let thumb_path = pdir.join("thumb.jpg");
         let filter_name = Filter::from_name(&meta.filter);
+        let bw_params = meta.bw_params.unwrap_or_default();
         let rotation = meta.rotation % 4;
         let mut timings = ReprocessTimings::default();
         if rewarp || !warped_path.exists() {
@@ -722,7 +727,7 @@ impl Store {
                 };
                 timings.rotate = t_rot.elapsed().as_millis();
                 let t_f = Instant::now();
-                let filtered = apply_filter(&rotated, filter_name);
+                let filtered = apply_filter_with_params(&rotated, filter_name, bw_params);
                 timings.filter = t_f.elapsed().as_millis();
                 if let Some(h) = h_warped {
                     timings.archive_encode = h.join().unwrap()?;
@@ -755,7 +760,7 @@ impl Store {
             };
             timings.rotate = t_rot.elapsed().as_millis();
             let t_f = Instant::now();
-            let filtered = apply_filter(&rotated, filter_name);
+            let filtered = apply_filter_with_params(&rotated, filter_name, bw_params);
             timings.filter = t_f.elapsed().as_millis();
             let (work_ms, thumb_ms) = std::thread::scope(|s| -> Result<(u128, u128)> {
                 let h_work = s.spawn(|| {
@@ -849,6 +854,26 @@ impl Store {
 
     /// 只换滤镜（用 warped.jpg 缓存，速度快）
     pub fn set_filter(&self, doc_id: &str, page_id: &str, filter: &str) -> Result<PageInfo> {
+        self.set_filter_with_params(doc_id, page_id, filter, None)
+    }
+
+    /// 切换滤镜并可持久化黑白参数；非黑白滤镜忽略参数。
+    pub fn set_filter_with_params(
+        &self,
+        doc_id: &str,
+        page_id: &str,
+        filter: &str,
+        params: Option<BwParams>,
+    ) -> Result<PageInfo> {
+        let selected = Filter::from_name(filter);
+        if selected.name() != filter {
+            bail!("滤镜无效");
+        }
+        let saved_params = if selected == Filter::Bw {
+            Some(params.unwrap_or_default().clamp())
+        } else {
+            None
+        };
         let mut doc = self.load_doc(doc_id)?;
         {
             let meta = doc
@@ -856,11 +881,48 @@ impl Store {
                 .iter_mut()
                 .find(|p| p.id == page_id)
                 .ok_or_else(|| anyhow!("页面不存在"))?;
-            meta.filter = filter.to_string();
+            meta.filter = selected.name().to_string();
+            meta.bw_params = saved_params;
         }
         self.save_doc(&mut doc)?;
         self.reprocess(doc_id, page_id, false)?;
         self.page_info(doc_id, page_id)
+    }
+
+    /// 实时预览：返回 (未滤镜原图, 当前滤镜结果) 的 JPEG 字节。
+    /// 使用 warped.jpg 缓存并缩到预览尺寸，不改动磁盘上的 work.jpg。
+    pub fn preview_filter(
+        &self,
+        doc_id: &str,
+        page_id: &str,
+        filter: &str,
+        params: BwParams,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let selected = Filter::from_name(filter);
+        if selected.name() != filter {
+            bail!("滤镜无效");
+        }
+        let doc = self.load_doc(doc_id)?;
+        let meta = doc
+            .pages
+            .iter()
+            .find(|p| p.id == page_id)
+            .ok_or_else(|| anyhow!("页面不存在"))?;
+        let pdir = self.page_dir(doc_id, page_id);
+        let cached = pdir.join("warped.jpg");
+        let source = if cached.exists() { cached } else { pdir.join("orig.jpg") };
+        let warped = image::open(source).context("预览源图丢失")?.to_rgb8();
+        let rotated = match meta.rotation % 4 {
+            1 => imageops::rotate90(&warped),
+            2 => imageops::rotate180(&warped),
+            3 => imageops::rotate270(&warped),
+            _ => warped,
+        };
+        let small = shrink(&rotated, 1400);
+        let original = encode_jpeg(&small, 82)?;
+        let filtered = apply_filter_with_params(&small, selected, params.clamp());
+        let filtered = encode_jpeg(&filtered, 82)?;
+        Ok((original, filtered))
     }
 
     pub fn set_filters(
@@ -1145,6 +1207,7 @@ impl Store {
             height: composed.height(),
             ocr_done: false,
             processing: false,
+            bw_params: None,
             detection_confidence: None,
             sharpness: None,
         };

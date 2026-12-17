@@ -133,7 +133,14 @@
       </button>
     </div>
     <div class="editor-canvas-wrap" id="editor-wrap">
-      <canvas id="editor-canvas"></canvas>
+      <canvas id="editor-canvas" title="滤镜阶段按住图片可查看原图"></canvas>
+      <div class="editor-zoom-controls" aria-label="编辑区缩放控制">
+        <button id="btn-editor-zoom-out" aria-label="缩小" title="缩小">−</button>
+        <span id="editor-zoom-level">100%</span>
+        <button id="btn-editor-zoom-in" aria-label="放大" title="放大">+</button>
+        <button id="btn-editor-zoom-reset" aria-label="重置缩放" title="重置缩放">重置</button>
+      </div>
+      <div class="editor-compare-hint" id="editor-compare-hint" style="display:none">按住图片查看原图</div>
     </div>
     <div class="editor-bar" id="crop-bar">
       <button class="btn" id="btn-auto-detect">自动检测</button>
@@ -151,6 +158,19 @@
         <button class="filter-chip" data-filter="shadow">去阴影</button>
       </div>
       <button class="btn primary" id="btn-editor-done">完成</button>
+    </div>
+    <div class="bw-controls" id="bw-controls" style="display:none">
+      <div class="bw-presets">
+        <span class="bw-title">黑白风格</span>
+        <button class="bw-preset" data-preset="soft">柔和</button>
+        <button class="bw-preset active" data-preset="classic">经典</button>
+        <button class="bw-preset" data-preset="high">高对比</button>
+      </div>
+      <div class="bw-sliders">
+        <label>对比度 <input type="range" id="bw-contrast" min="-50" max="50" value="0" /><b id="bw-contrast-val">0</b></label>
+        <label>亮度 <input type="range" id="bw-brightness" min="-50" max="50" value="0" /><b id="bw-brightness-val">0</b></label>
+        <label>颗粒感 <input type="range" id="bw-grain" min="-50" max="50" value="0" /><b id="bw-grain-val">0</b></label>
+      </div>
     </div>
   </div>
 

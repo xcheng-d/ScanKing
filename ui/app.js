@@ -1477,6 +1477,13 @@ $("btn-doc-ocr").onclick = async () => {
   }
 };
 
+// 黑白滤镜预设：数值与 core::filters::BwParams 一致（-50..=50）
+const BW_PRESETS = {
+  soft: { contrast: -20, brightness: 10, grain: -30 },
+  classic: { contrast: 0, brightness: 0, grain: 0 },
+  high: { contrast: 30, brightness: 0, grain: 10 },
+};
+
 // ---------------- 裁剪 / 滤镜编辑器 ----------------
 const canvas = $("editor-canvas");
 const ctx = canvas.getContext("2d");
@@ -1490,6 +1497,19 @@ const editor = {
   ox: 0, oy: 0,      // 画布内偏移
   dragging: -1,
   pendingFilter: "bw_red",
+  bw: { ...BW_PRESETS.classic, preset: "classic", dirty: false },
+  compareImg: null,
+  showOriginal: false,
+  compareHeld: false,
+  comparePointerId: null,
+  compareSeq: 0,
+  previewTimer: null,
+  previewSeq: 0,
+  zoom: 1,
+  panX: 0,
+  panY: 0,
+  panning: false,
+  panStart: null,
 };
 let editorReturnView = "view-doc";
 let editorNavigating = false;
@@ -1517,6 +1537,20 @@ async function loadEditorPage(idx) {
   editor.quad = (p.meta.quad || p.quad).map((q) => [q[0], q[1]]);
   editor.rotation = p.meta.rotation;
   editor.pendingFilter = p.meta.filter;
+  const saved = p.meta.bw_params || BW_PRESETS.classic;
+  const preset = Object.keys(BW_PRESETS).find((name) => {
+    const v = BW_PRESETS[name];
+    return v.contrast === saved.contrast && v.brightness === saved.brightness && v.grain === saved.grain;
+  });
+  editor.bw = { ...saved, preset: preset || "classic", dirty: false };
+  syncBwControls();
+  resetCompare();
+  editor.zoom = 1;
+  editor.panX = 0;
+  editor.panY = 0;
+  editor.panning = false;
+  editor.panStart = null;
+  updateEditorZoomUI();
   updateEditorNavigation();
   $("crop-bar").style.display = "flex";
   $("filter-bar").style.display = "none";
@@ -1566,12 +1600,183 @@ function loadEditorImage(url, toOrig) {
     img.onload = () => {
       editor.img = img;
       editor.toOrig = toOrig; // 预览像素 -> 原图像素倍率
+      if (editor.compareImg && (
+        editor.compareImg.naturalWidth !== img.naturalWidth ||
+        editor.compareImg.naturalHeight !== img.naturalHeight
+      )) {
+        editor.compareImg = null;
+        editor.showOriginal = false;
+        editor.compareHeld = false;
+        editor.comparePointerId = null;
+        updateFilterPanel();
+      }
       fitCanvas();
       resolve();
     };
     img.onerror = () => { toast("图片加载失败"); resolve(); };
     img.src = url;
   });
+}
+function loadImage(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("预览图加载失败"));
+    img.src = url;
+  });
+}
+function jpegDataUrl(base64) { return `data:image/jpeg;base64,${base64}`; }
+function currentBwParams() {
+  return {
+    contrast: editor.bw.contrast,
+    brightness: editor.bw.brightness,
+    grain: editor.bw.grain,
+  };
+}
+function syncBwControls() {
+  for (const key of ["contrast", "brightness", "grain"]) {
+    const slider = $(`bw-${key}`);
+    const label = $(`bw-${key}-val`);
+    if (slider) slider.value = editor.bw[key];
+    if (label) label.textContent = editor.bw[key] > 0 ? `+${editor.bw[key]}` : editor.bw[key];
+  }
+  document.querySelectorAll(".bw-preset").forEach((b) => {
+    b.classList.toggle("active", b.dataset.preset === editor.bw.preset);
+  });
+}
+function updateFilterPanel() {
+  const inFilter = editor.stage === "filter";
+  const isBw = inFilter && editor.page?.meta.filter === "bw";
+  $("bw-controls").style.display = isBw ? "flex" : "none";
+  if (!editor.compareImg) editor.showOriginal = false;
+  $("editor-compare-hint").style.display = inFilter && !editor.showOriginal ? "" : "none";
+}
+function cancelBwPreview() {
+  clearTimeout(editor.previewTimer);
+  editor.previewTimer = null;
+  editor.previewSeq++;
+}
+function resetCompare() {
+  cancelBwPreview();
+  editor.compareSeq++;
+  editor.compareHeld = false;
+  editor.comparePointerId = null;
+  editor.compareImg = null;
+  editor.showOriginal = false;
+  updateFilterPanel();
+}
+function scheduleBwPreview() {
+  clearTimeout(editor.previewTimer);
+  editor.previewTimer = setTimeout(() => refreshBwPreview(), 180);
+}
+async function refreshBwPreview() {
+  if (!editor.page || editor.stage !== "filter") return;
+  const seq = ++editor.previewSeq;
+  const filter = editor.page.meta.filter;
+  try {
+    const res = await call("page_preview_filter", {
+      docId: currentDocId,
+      pageId: editor.page.meta.id,
+      filter,
+      params: filter === "bw" ? currentBwParams() : null,
+    });
+    if (seq !== editor.previewSeq) return;
+    const [original, filtered] = await Promise.all([
+      loadImage(jpegDataUrl(res.original)),
+      loadImage(jpegDataUrl(res.filtered)),
+    ]);
+    if (seq !== editor.previewSeq) return;
+    editor.compareImg = original;
+    editor.img = filtered;
+    fitCanvas();
+    drawEditor();
+    updateFilterPanel();
+  } catch (error) {
+    console.error("滤镜预览失败：", error);
+  }
+}
+async function persistBwParams() {
+  if (!editor.page || editor.page.meta.filter !== "bw") return;
+  cancelBwPreview();
+  loading(true, "应用黑白参数…");
+  try {
+    const info = await call("page_set_filter", {
+      docId: currentDocId,
+      pageId: editor.page.meta.id,
+      filter: "bw",
+      params: currentBwParams(),
+    });
+    bust = Date.now();
+    editor.page = info;
+    currentDoc.pages[currentPageIdx] = info;
+    editor.bw.dirty = false;
+    await loadEditorImage(src(info.work, bust), 1);
+    drawEditor();
+  } catch (error) {
+    console.error("保存黑白参数失败：", error);
+    toast("保存黑白参数失败：" + error);
+  } finally {
+    loading(false);
+  }
+}
+function applyBwPreset(name) {
+  const preset = BW_PRESETS[name];
+  if (!preset) return;
+  editor.bw = { ...preset, preset: name, dirty: true };
+  syncBwControls();
+  scheduleBwPreview();
+  persistBwParams();
+}
+function editorDisplaySize() {
+  const img = editor.img;
+  if (!img) return [0, 0];
+  const rotated = editor.stage === "crop" && editor.rotation % 2 !== 0;
+  return rotated ? [img.height, img.width] : [img.width, img.height];
+}
+function editorView() {
+  return { scale: editor.scale * editor.zoom, ox: editor.ox + editor.panX, oy: editor.oy + editor.panY };
+}
+function pointerOnEditorImage(e) {
+  if (!editor.img) return false;
+  const [x, y] = evPos(e);
+  const view = editorView();
+  return x >= view.ox && x <= view.ox + editor.img.width * view.scale
+    && y >= view.oy && y <= view.oy + editor.img.height * view.scale;
+}
+function editorDrawRect(img, view) {
+  if (!img) return view;
+  const width = img.naturalWidth || img.width;
+  const height = img.naturalHeight || img.height;
+  const baseWidth = editor.img?.naturalWidth || editor.img?.width || width;
+  const baseHeight = editor.img?.naturalHeight || editor.img?.height || height;
+  if (width === baseWidth && height === baseHeight) {
+    return { ox: view.ox, oy: view.oy, scale: view.scale, w: width * view.scale, h: height * view.scale };
+  }
+  const dpr = window.devicePixelRatio || 1;
+  const pad = 26 * dpr;
+  const base = Math.min((canvas.width - pad * 2) / width, (canvas.height - pad * 2) / height);
+  const scale = base * editor.zoom;
+  return {
+    ox: (canvas.width - width * base) / 2 + editor.panX,
+    oy: (canvas.height - height * base) / 2 + editor.panY,
+    scale,
+    w: width * scale,
+    h: height * scale,
+  };
+}
+function clampEditorPan() {
+  if (!editor.img || !canvas.width) return;
+  if (editor.zoom <= 1.001) {
+    editor.panX = 0;
+    editor.panY = 0;
+    return;
+  }
+  const dpr = window.devicePixelRatio || 1;
+  const [dw, dh] = editorDisplaySize();
+  const slackX = Math.max(36 * dpr, (dw * editor.scale * editor.zoom - canvas.width) / 2 + 36 * dpr);
+  const slackY = Math.max(36 * dpr, (dh * editor.scale * editor.zoom - canvas.height) / 2 + 36 * dpr);
+  editor.panX = Math.max(-slackX, Math.min(slackX, editor.panX));
+  editor.panY = Math.max(-slackY, Math.min(slackY, editor.panY));
 }
 function fitCanvas() {
   const wrap = $("editor-wrap");
@@ -1581,24 +1786,77 @@ function fitCanvas() {
   const img = editor.img;
   if (!img) return;
   const pad = 26 * dpr;
-  const rotated = editor.stage === "crop" && editor.rotation % 2 !== 0;
-  const displayWidth = rotated ? img.height : img.width;
-  const displayHeight = rotated ? img.width : img.height;
+  const [displayWidth, displayHeight] = editorDisplaySize();
   const s = Math.min((canvas.width - pad * 2) / displayWidth, (canvas.height - pad * 2) / displayHeight);
   editor.scale = s;
   editor.ox = (canvas.width - img.width * s) / 2;
   editor.oy = (canvas.height - img.height * s) / 2;
+  clampEditorPan();
+}
+function updateEditorZoomUI() {
+  const label = $("editor-zoom-level");
+  if (label) label.textContent = `${Math.round(editor.zoom * 100)}%`;
+}
+function applyEditorZoom(next, anchorX, anchorY, baseZoom, basePanX, basePanY) {
+  const zoom = Math.max(1, Math.min(4, next));
+  if (!editor.img || !canvas.width) {
+    editor.zoom = zoom;
+    updateEditorZoomUI();
+    return;
+  }
+  const ax = anchorX ?? canvas.width / 2;
+  const ay = anchorY ?? canvas.height / 2;
+  const baseScale = editor.scale * baseZoom;
+  const ix = (ax - editor.ox - basePanX) / baseScale;
+  const iy = (ay - editor.oy - basePanY) / baseScale;
+  editor.zoom = zoom;
+  if (zoom <= 1.001) {
+    editor.panX = 0;
+    editor.panY = 0;
+  } else {
+    const scale = editor.scale * zoom;
+    editor.panX = ax - ix * scale - editor.ox;
+    editor.panY = ay - iy * scale - editor.oy;
+  }
+  clampEditorPan();
+  updateEditorZoomUI();
+  drawEditor();
+}
+function setEditorZoom(next, anchorX, anchorY) {
+  applyEditorZoom(next, anchorX, anchorY, editor.zoom, editor.panX, editor.panY);
+}
+function resetEditorView() {
+  editor.zoom = 1;
+  editor.panX = 0;
+  editor.panY = 0;
+  editor.panning = false;
+  editor.panStart = null;
+  canvas.style.cursor = "";
+  updateEditorZoomUI();
+  fitCanvas();
+  drawEditor();
+}
+function startEditorPan(e) {
+  const [x, y] = evPos(e);
+  editor.dragging = -1;
+  editor.panning = true;
+  editor.panStart = { x, y, panX: editor.panX, panY: editor.panY };
+  canvas.setPointerCapture?.(e.pointerId);
+  canvas.style.cursor = "grabbing";
+  drawEditor();
 }
 window.addEventListener("resize", () => { if ($("view-editor").classList.contains("active")) { fitCanvas(); drawEditor(); } });
 
 // 原图坐标 -> 画布坐标（quad 存原图坐标；预览图 = 原图 * preview_scale）
 function o2c(pt) {
   const ps = 1 / editor.toOrig;
-  return [editor.ox + pt[0] * ps * editor.scale, editor.oy + pt[1] * ps * editor.scale];
+  const view = editorView();
+  return [view.ox + pt[0] * ps * view.scale, view.oy + pt[1] * ps * view.scale];
 }
 function c2o(x, y) {
   const ps = 1 / editor.toOrig;
-  return [(x - editor.ox) / (ps * editor.scale), (y - editor.oy) / (ps * editor.scale)];
+  const view = editorView();
+  return [(x - view.ox) / (ps * view.scale), (y - view.oy) / (ps * view.scale)];
 }
 function editorDisplayAngle() {
   return editor.stage === "crop" ? (editor.rotation % 4) * Math.PI / 2 : 0;
@@ -1616,6 +1874,7 @@ function editorPointerPos(e) {
 function drawEditor() {
   if (!editor.img) return;
   ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const view = editorView();
   const angle = editorDisplayAngle();
   ctx.save();
   if (angle) {
@@ -1623,7 +1882,9 @@ function drawEditor() {
     ctx.rotate(angle);
     ctx.translate(-canvas.width / 2, -canvas.height / 2);
   }
-  ctx.drawImage(editor.img, editor.ox, editor.oy, editor.img.width * editor.scale, editor.img.height * editor.scale);
+  const shown = editor.showOriginal && editor.compareImg ? editor.compareImg : editor.img;
+  const shownRect = editorDrawRect(shown, view);
+  ctx.drawImage(shown, shownRect.ox, shownRect.oy, shownRect.w, shownRect.h);
   if (editor.stage !== "crop") {
     ctx.restore();
     return;
@@ -1703,7 +1964,8 @@ function drawEditor() {
       ctx.rotate(angle);
       ctx.translate(-canvas.width / 2, -canvas.height / 2);
     }
-    ctx.drawImage(editor.img, editor.ox, editor.oy, editor.img.width * editor.scale, editor.img.height * editor.scale);
+    const magnified = editor.showOriginal && editor.compareImg ? editor.compareImg : editor.img;
+    ctx.drawImage(magnified, shownRect.ox, shownRect.oy, shownRect.w, shownRect.h);
     ctx.restore();
     // 放大镜十字
     ctx.strokeStyle = "#3b82f6";
@@ -1728,16 +1990,44 @@ function normalizeAngle(angle) {
   return angle;
 }
 canvas.addEventListener("pointerdown", (e) => {
+  if (editor.stage === "filter" && e.button === 0 && pointerOnEditorImage(e)) {
+    beginCompareHold(e);
+  }
   if (e.pointerType === "touch") {
     editorTouchPoints.set(e.pointerId, [e.clientX, e.clientY]);
     canvas.setPointerCapture(e.pointerId);
     if (editorTouchPoints.size >= 2) {
       editor.dragging = -1;
+      editor.panning = false;
       const points = [...editorTouchPoints.values()];
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const midX = ((points[0][0] + points[1][0]) / 2 - rect.left) * dpr;
+      const midY = ((points[0][1] + points[1][1]) / 2 - rect.top) * dpr;
       editorTouchRotation = {
         angle: Math.atan2(points[1][1] - points[0][1], points[1][0] - points[0][0]),
+        distance: Math.hypot(points[1][0] - points[0][0], points[1][1] - points[0][1]),
         accumulated: 0,
+        zoom: editor.zoom,
+        panX: editor.panX,
+        panY: editor.panY,
+        anchor: rotateEditorPoint(midX, midY, -editorDisplayAngle()),
       };
+      return;
+    }
+  }
+  if (editor.zoom > 1.001 && !editor.panning) {
+    if (editor.stage !== "crop") {
+      startEditorPan(e);
+      return;
+    }
+    const [x, y] = editorPointerPos(e);
+    const dpr = window.devicePixelRatio || 1;
+    const pts = editor.quad.map(o2c);
+    const nearCorner = pts.some(([px, py]) => Math.hypot(px - x, py - y) < 40 * dpr);
+    const nearEdge = hitEdgeMidpoint(x, y, pts, dpr) >= 0;
+    if (!nearCorner && !nearEdge) {
+      startEditorPan(e);
       return;
     }
   }
@@ -1775,21 +2065,46 @@ canvas.addEventListener("pointerdown", (e) => {
   drawEditor();
 });
 canvas.addEventListener("pointermove", (e) => {
+  if (editor.panning && editor.panStart) {
+    const [x, y] = evPos(e);
+    editor.panX = editor.panStart.panX + x - editor.panStart.x;
+    editor.panY = editor.panStart.panY + y - editor.panStart.y;
+    clampEditorPan();
+    drawEditor();
+    return;
+  }
   if (editorTouchPoints.has(e.pointerId)) {
     editorTouchPoints.set(e.pointerId, [e.clientX, e.clientY]);
     if (editorTouchPoints.size >= 2) {
       const points = [...editorTouchPoints.values()];
       const angle = Math.atan2(points[1][1] - points[0][1], points[1][0] - points[0][0]);
+      const distance = Math.hypot(points[1][0] - points[0][0], points[1][1] - points[0][1]);
       if (!editorTouchRotation) {
-        editorTouchRotation = { angle, accumulated: 0 };
+        const rect = canvas.getBoundingClientRect();
+        const dpr = window.devicePixelRatio || 1;
+        const midX = ((points[0][0] + points[1][0]) / 2 - rect.left) * dpr;
+        const midY = ((points[0][1] + points[1][1]) / 2 - rect.top) * dpr;
+        editorTouchRotation = {
+          angle, distance, accumulated: 0,
+          zoom: editor.zoom, panX: editor.panX, panY: editor.panY,
+          anchor: rotateEditorPoint(midX, midY, -editorDisplayAngle()),
+        };
         return;
       }
-      editorTouchRotation.accumulated += normalizeAngle(angle - editorTouchRotation.angle);
-      editorTouchRotation.angle = angle;
+      const gesture = editorTouchRotation;
+      if (gesture.distance > 0) {
+        applyEditorZoom(
+          gesture.zoom * distance / gesture.distance,
+          gesture.anchor[0], gesture.anchor[1],
+          gesture.zoom, gesture.panX, gesture.panY,
+        );
+      }
+      gesture.accumulated += normalizeAngle(angle - gesture.angle);
+      gesture.angle = angle;
       const threshold = Math.PI / 3;
-      if (Math.abs(editorTouchRotation.accumulated) >= threshold) {
-        const direction = Math.sign(editorTouchRotation.accumulated);
-        editorTouchRotation.accumulated -= direction * threshold;
+      if (Math.abs(gesture.accumulated) >= threshold) {
+        const direction = Math.sign(gesture.accumulated);
+        gesture.accumulated -= direction * threshold;
         rotateEditorBy(direction);
       }
       return;
@@ -1850,7 +2165,11 @@ canvas.addEventListener("pointermove", (e) => {
     canvas.style.cursor = hitEdgeMidpoint(x, y, pts, dpr) >= 0 ? "grab"
       : pointInQuad(x, y, pts) ? "move" : "";
   }
-  if (editor.dragging < 0 || editor.stage !== "crop") return;
+  if (editor.stage !== "crop") {
+    canvas.style.cursor = editor.zoom > 1.001 ? "grab" : "";
+    return;
+  }
+  if (editor.dragging < 0) return;
   const [x, y] = editorPointerPos(e);
   const o = c2o(x, y);
   const p = editor.page;
@@ -1860,9 +2179,13 @@ canvas.addEventListener("pointermove", (e) => {
   drawEditor();
 });
 function endEditorPointer(e) {
+  endCompareHold(e);
   editorTouchPoints.delete(e.pointerId);
   if (editorTouchPoints.size < 2) editorTouchRotation = null;
   editor.dragging = -1;
+  editor.panning = false;
+  editor.panStart = null;
+  canvas.style.cursor = "";
   editor.moveStart = null;
   editor.moveQuad = null;
   editor.moveNormal = null;
@@ -1870,6 +2193,20 @@ function endEditorPointer(e) {
 }
 canvas.addEventListener("pointerup", endEditorPointer);
 canvas.addEventListener("pointercancel", endEditorPointer);
+canvas.addEventListener("lostpointercapture", endCompareHold);
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const [x, y] = evPos(e);
+  setEditorZoom(editor.zoom + (e.deltaY < 0 ? 0.2 : -0.2), x, y);
+}, { passive: false });
+canvas.addEventListener("dblclick", (e) => {
+  const [x, y] = evPos(e);
+  setEditorZoom(editor.zoom > 1.001 ? 1 : 2, x, y);
+});
+$("btn-editor-zoom-out").onclick = () => setEditorZoom(editor.zoom - 0.25);
+$("btn-editor-zoom-in").onclick = () => setEditorZoom(editor.zoom + 0.25);
+$("btn-editor-zoom-reset").onclick = () => resetEditorView();
 
 // 边中点拖点的最小边长（画布像素 × dpr）：短边不显示、不可拖
 const EDGE_MID_MIN = 56;
@@ -1993,6 +2330,10 @@ $("btn-crop-next").onclick = async () => {
     document.querySelectorAll(".filter-chip").forEach((c) => c.classList.toggle("active", c.dataset.filter === info.meta.filter));
     currentDoc.pages[currentPageIdx] = info;
     await loadEditorImage(src(info.work, bust), 1);
+    resetEditorView();
+    syncBwControls();
+    resetCompare();
+    if (info.meta.filter === "bw") refreshBwPreview();
     drawEditor();
   } finally { loading(false); }
 };
@@ -2001,17 +2342,86 @@ document.querySelectorAll(".filter-chip").forEach((chip) => {
     const p = editor.page;
     loading(true, "应用滤镜…");
     try {
-      const info = await call("page_set_filter", { docId: currentDocId, pageId: p.meta.id, filter: chip.dataset.filter });
+      const nextFilter = chip.dataset.filter;
+      const info = await call("page_set_filter", {
+        docId: currentDocId,
+        pageId: p.meta.id,
+        filter: nextFilter,
+        params: nextFilter === "bw" ? currentBwParams() : null,
+      });
       bust = Date.now();
       editor.page = info;
       currentDoc.pages[currentPageIdx] = info;
+      if (nextFilter === "bw" && info.meta.bw_params) {
+        editor.bw = { ...info.meta.bw_params, preset: "classic", dirty: false };
+        syncBwControls();
+      }
       document.querySelectorAll(".filter-chip").forEach((c) => c.classList.toggle("active", c === chip));
       await loadEditorImage(src(info.work, bust), 1);
+      resetEditorView();
+      resetCompare();
+      if (nextFilter === "bw") refreshBwPreview();
       drawEditor();
     } finally { loading(false); }
   };
 });
-$("btn-editor-done").onclick = () => backTo(editorReturnView);
+for (const key of ["contrast", "brightness", "grain"]) {
+  const slider = $(`bw-${key}`);
+  slider.addEventListener("input", (event) => {
+    editor.bw[key] = Number(event.target.value);
+    editor.bw.preset = "";
+    editor.bw.dirty = true;
+    syncBwControls();
+    scheduleBwPreview();
+  });
+  slider.addEventListener("change", () => {
+    if (editor.page?.meta.filter === "bw") persistBwParams();
+  });
+}
+document.querySelectorAll(".bw-preset").forEach((button) => {
+  button.onclick = () => applyBwPreset(button.dataset.preset);
+});
+async function showCompareOriginal(show) {
+  const seq = ++editor.compareSeq;
+  if (!show) {
+    editor.showOriginal = false;
+    updateFilterPanel();
+    drawEditor();
+    return;
+  }
+  if (!editor.compareImg) await refreshBwPreview();
+  if (seq !== editor.compareSeq || !editor.compareHeld) return;
+  editor.showOriginal = true;
+  updateFilterPanel();
+  drawEditor();
+}
+function beginCompareHold(e) {
+  if (editor.stage !== "filter" || editor.compareHeld) return;
+  editor.compareHeld = true;
+  editor.comparePointerId = e.pointerId ?? null;
+  const target = e.currentTarget;
+  if (e.pointerId != null) {
+    try { target.setPointerCapture?.(e.pointerId); } catch (_) { /* 忽略捕获失败 */ }
+  }
+  showCompareOriginal(true);
+}
+function endCompareHold(e) {
+  if (!editor.compareHeld) return;
+  if (editor.comparePointerId != null && e?.pointerId != null && e.pointerId !== editor.comparePointerId) return;
+  editor.compareHeld = false;
+  editor.comparePointerId = null;
+  const target = e?.currentTarget || canvas;
+  if (e?.pointerId != null) {
+    try {
+      if (target.hasPointerCapture?.(e.pointerId)) target.releasePointerCapture(e.pointerId);
+    } catch (_) { /* 忽略释放失败 */ }
+  }
+  showCompareOriginal(false);
+}
+$("btn-editor-done").onclick = async () => {
+  if (editor.bw.dirty && editor.page?.meta.filter === "bw") await persistBwParams();
+  backTo(editorReturnView);
+};
 
 window.addEventListener("scanking-native-menu", (event) => {
   const activeView = document.querySelector(".view.active")?.id;

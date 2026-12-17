@@ -2,7 +2,7 @@
 
 use image::{Rgb, RgbImage};
 use scanking_core::detect::detect_quad;
-use scanking_core::filters::{apply_filter, Filter};
+use scanking_core::filters::{apply_filter, apply_filter_with_params, BwParams, Filter};
 use scanking_core::geometry::{dist, order_quad, warp_quad, Pt};
 use scanking_core::store::Store;
 
@@ -222,6 +222,31 @@ fn test_filters_run() {
 }
 
 #[test]
+fn test_bw_params_and_presets_change_output() {
+    assert_eq!(BwParams::from_preset("soft"), Some(BwParams::soft()));
+    assert_eq!(BwParams::from_preset("classic"), Some(BwParams::classic()));
+    assert_eq!(BwParams::from_preset("high"), Some(BwParams::high_contrast()));
+    assert_eq!(BwParams::from_preset("unknown"), None);
+
+    let (img, truth) = synth_photo();
+    let warped = warp_quad(&img, order_quad(truth));
+    let soft = apply_filter_with_params(&warped, Filter::Bw, BwParams::soft());
+    let classic = apply_filter_with_params(&warped, Filter::Bw, BwParams::classic());
+    let high = apply_filter_with_params(&warped, Filter::Bw, BwParams::high_contrast());
+    assert_ne!(soft.as_raw(), classic.as_raw(), "柔和档应与经典档不同");
+    assert_ne!(high.as_raw(), classic.as_raw(), "高对比档应与经典档不同");
+    assert_eq!(classic.as_raw(), apply_filter(&warped, Filter::Bw).as_raw(), "默认参数兼容旧接口");
+
+    for out in [&soft, &classic, &high] {
+        let binary = out.pixels().filter(|p| p[0] <= 16 || p[0] >= 239).count();
+        assert!(
+            binary as f32 > out.pixels().len() as f32 * 0.90,
+            "参数化输出仍应保持高对比二值化"
+        );
+    }
+}
+
+#[test]
 fn test_bw_red_preserves_faint_lines_and_red_stamps() {
     assert_eq!(Filter::from_name("bw_red"), Filter::BwRed);
     let mut img = image::RgbImage::from_pixel(65, 65, image::Rgb([255, 255, 255]));
@@ -245,8 +270,8 @@ fn test_bw_red_preserves_faint_lines_and_red_stamps() {
     let bw = apply_filter(&img, Filter::Bw);
     let bw_red = apply_filter(&img, Filter::BwRed);
     assert!(
-        bw.get_pixel(20, 32)[0] > 200,
-        "测试细线应在普通黑白滤镜中变淡"
+        bw.get_pixel(20, 32)[0] < 200,
+        "改进后的黑白滤镜也应保留淡细线"
     );
     assert!(bw_red.get_pixel(20, 32)[0] < 200, "黑字红章滤镜应保留淡细线");
     assert_eq!(bw_red.get_pixel(32, 32), &image::Rgb([255, 0, 0]));
@@ -296,8 +321,8 @@ fn test_bw_red_preserves_faint_lines_and_red_stamps() {
     let ordinary = apply_filter(&cyan_text, Filter::Bw);
     let color_aware = apply_filter(&cyan_text, Filter::BwRed);
     assert!(
-        ordinary.get_pixel(20, 32)[0] > 200,
-        "普通黑白滤镜应复现低对比蓝色细线变淡的问题"
+        ordinary.get_pixel(20, 32)[0] < 40,
+        "改进后的黑白滤镜也应保留低对比蓝色细线"
     );
     assert!(
         color_aware.get_pixel(20, 32)[0] < 40,
@@ -343,6 +368,56 @@ fn test_bw_red_no_red_bleed_and_colored_background_contrast() {
     let paper_px = filtered.get_pixel(5, 5);
     assert_eq!(paper_px[0], paper_px[1], "绿色纸面不能被误判为印章");
     assert_eq!(paper_px[1], paper_px[2]);
+}
+
+#[test]
+fn test_bw_document_contrast_noise_and_edges() {
+    let mut img = image::RgbImage::from_pixel(81, 81, image::Rgb([235, 235, 235]));
+    // 低对比细线（模拟褪色打印/铅笔字）
+    for x in 12..69 {
+        img.put_pixel(x, 40, image::Rgb([205, 205, 205]));
+    }
+    // 小块短笔画（模拟小字号）
+    for y in 50..53 {
+        for x in 30..34 {
+            img.put_pixel(x, y, image::Rgb([210, 210, 210]));
+        }
+    }
+    // 孤立深色噪点
+    for (x, y) in [(5u32, 5u32), (70, 10), (10, 70), (75, 70), (20, 15)] {
+        img.put_pixel(x, y, image::Rgb([120, 120, 120]));
+    }
+
+    let out = apply_filter(&img, Filter::Bw);
+    assert!(
+        out.get_pixel(40, 40)[0] < 40,
+        "低对比细线应增强为黑字: {:?}",
+        out.get_pixel(40, 40)
+    );
+    assert!(
+        out.get_pixel(32, 51)[0] < 60,
+        "小字号短笔画应保持完整: {:?}",
+        out.get_pixel(32, 51)
+    );
+    assert!(
+        out.get_pixel(40, 39)[0] > 220,
+        "笔画外应干净归白: {:?}",
+        out.get_pixel(40, 39)
+    );
+    assert!(
+        out.get_pixel(2, 2)[0] > 240,
+        "纸面应归一为纯白: {:?}",
+        out.get_pixel(2, 2)
+    );
+    for (x, y) in [(5u32, 5u32), (70, 10), (10, 70), (75, 70), (20, 15)] {
+        assert!(
+            out.get_pixel(x, y)[0] > 200,
+            "孤立噪点应被抑制: ({},{}) {:?}",
+            x,
+            y,
+            out.get_pixel(x, y)
+        );
+    }
 }
 
 #[test]
@@ -427,6 +502,16 @@ fn test_store_full_workflow() {
 
     let info = store.set_filter(&doc.id, &p1.meta.id, "bw").unwrap();
     assert_eq!(info.meta.filter, "bw");
+
+    let params = BwParams::high_contrast();
+    let info = store
+        .set_filter_with_params(&doc.id, &p1.meta.id, "bw", Some(params))
+        .unwrap();
+    assert_eq!(info.meta.bw_params, Some(params));
+    let (original, filtered) = store
+        .preview_filter(&doc.id, &p1.meta.id, "bw", params)
+        .unwrap();
+    assert!(!original.is_empty() && !filtered.is_empty(), "实时预览应返回 JPEG 字节");
 
     let updated = store
         .set_filters(

@@ -302,6 +302,10 @@ let selectMode = null;
 let selected = [];
 let pageSelectionDrag = null;
 let pageSelectionScrollFrame = 0;
+let pageReorder = null;
+let pageReorderArmed = false;
+let pageReorderSaving = false;
+let pageReorderScrollFrame = 0;
 let bust = Date.now();
 
 // ---------------- 文档库 ----------------
@@ -362,6 +366,163 @@ function attachPress(el, onTap, onLong) {
   el.addEventListener("contextmenu", (e) => e.preventDefault());
 }
 
+// ---------------- 页面长按拖动排序 ----------------
+const LONG_PRESS_MS = 420;
+const PRESS_MOVE_TOLERANCE = 10;
+
+function showReorderHint(text) {
+  const hint = $("reorder-hint");
+  if (!hint) return;
+  hint.textContent = text;
+  hint.hidden = false;
+}
+function clearReorderFeedback() {
+  const grid = $("page-grid");
+  grid.querySelectorAll(".drag-ready, .dragging, .drop-before, .drop-after")
+    .forEach((c) => c.classList.remove("drag-ready", "dragging", "drop-before", "drop-after"));
+  grid.classList.remove("reordering");
+  const hint = $("reorder-hint");
+  if (hint) hint.hidden = true;
+}
+function stopReorderAutoScroll() {
+  if (pageReorderScrollFrame) cancelAnimationFrame(pageReorderScrollFrame);
+  pageReorderScrollFrame = 0;
+}
+function autoScrollPageReorder() {
+  pageReorderScrollFrame = 0;
+  if (!pageReorder) return;
+  const scroll = $("page-grid").closest(".scroll");
+  const bounds = scroll.getBoundingClientRect();
+  const edge = 56;
+  let speed = 0;
+  if (pageReorder.y < bounds.top + edge && scroll.scrollTop > 0) {
+    speed = -Math.ceil((bounds.top + edge - pageReorder.y) / 5);
+  } else if (pageReorder.y > bounds.bottom - edge &&
+             scroll.scrollTop + scroll.clientHeight < scroll.scrollHeight) {
+    speed = Math.ceil((pageReorder.y - (bounds.bottom - edge)) / 5);
+  }
+  if (speed) {
+    scroll.scrollTop += speed;
+    updateReorderTarget(pageReorder.x, pageReorder.y);
+    pageReorderScrollFrame = requestAnimationFrame(autoScrollPageReorder);
+  }
+}
+function updateReorderTarget(x, y) {
+  if (!pageReorder || !currentDoc) return;
+  const grid = $("page-grid");
+  const cells = [...grid.querySelectorAll(".page-cell")];
+  cells.forEach((c) => c.classList.remove("drop-before", "drop-after"));
+  const sourceIdx = cells.findIndex((c) => c.dataset.pageId === pageReorder.pageId);
+  if (sourceIdx < 0) return;
+  let insertAt = sourceIdx;
+  const hit = document.elementFromPoint(x, y)?.closest(".page-cell");
+  if (hit && grid.contains(hit) && hit.dataset.pageId !== pageReorder.pageId) {
+    const targetIdx = cells.indexOf(hit);
+    const rect = hit.getBoundingClientRect();
+    const after = x >= rect.left + rect.width / 2;
+    hit.classList.add(after ? "drop-after" : "drop-before");
+    insertAt = targetIdx + (after ? 1 : 0);
+  }
+  // insertAt 是原数组中的插入位置；移除来源页后，位于其后的目标索引需减一
+  const finalIdx = insertAt > sourceIdx ? insertAt - 1 : insertAt;
+  pageReorder.insertAt = insertAt;
+  pageReorder.finalIdx = finalIdx;
+  showReorderHint(finalIdx === sourceIdx
+    ? `第 ${sourceIdx + 1} 页 · 松手取消`
+    : `第 ${sourceIdx + 1} 页 → 第 ${finalIdx + 1} 页 · 松手保存`);
+}
+async function finishPageReorder() {
+  const state = pageReorder;
+  stopReorderAutoScroll();
+  pageReorder = null;
+  pageReorderArmed = false;
+  clearReorderFeedback();
+  if (!state || state.finalIdx == null || !currentDoc) return;
+  const sourceIdx = currentDoc.pages.findIndex((p) => p.meta.id === state.pageId);
+  if (sourceIdx < 0 || state.finalIdx === sourceIdx) return;
+  const ids = currentDoc.pages.map((p) => p.meta.id);
+  ids.splice(sourceIdx, 1);
+  ids.splice(state.finalIdx, 0, state.pageId);
+  pageReorderSaving = true;
+  try {
+    await call("pages_reorder", { docId: currentDocId, pageIds: ids });
+    await refreshDoc();
+    toast(`已将第 ${sourceIdx + 1} 页移到第 ${state.finalIdx + 1} 页`);
+  } finally {
+    pageReorderSaving = false;
+  }
+}
+function attachPageCellInteraction(cell, pageId, onTap) {
+  let timer = null, longed = false, dragged = false, pointerId = null, startX = 0, startY = 0;
+  const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
+  cell.addEventListener("pointerdown", (e) => {
+    if (e.target.closest(".page-more") || !e.isPrimary || e.button !== 0) return;
+    if (isMultiPageSelectionMode() || pageReorderArmed || pageReorderSaving) return;
+    if (currentDoc?.pages.find((p) => p.meta.id === pageId)?.meta.processing) return;
+    pointerId = e.pointerId;
+    startX = e.clientX;
+    startY = e.clientY;
+    longed = false;
+    dragged = false;
+    timer = setTimeout(() => {
+      timer = null;
+      longed = true;
+      pageReorderArmed = true;
+      cell.classList.add("drag-ready");
+      showReorderHint("拖动页面调整顺序 · 松手取消");
+      try { navigator.vibrate?.(15); } catch {}
+    }, LONG_PRESS_MS);
+  });
+  cell.addEventListener("pointermove", (e) => {
+    if (e.pointerId !== pointerId) return;
+    const distance = Math.hypot(e.clientX - startX, e.clientY - startY);
+    if (!longed) {
+      // 轻微移动不再取消长按，只有明确滚动意图才取消，避免长按菜单/拖拽失效
+      if (distance > PRESS_MOVE_TOLERANCE) {
+        clearTimer();
+        pointerId = null;
+      }
+      return;
+    }
+    if (!dragged) {
+      if (distance < 4) return;
+      dragged = true;
+      cell.classList.remove("drag-ready");
+      cell.classList.add("dragging");
+      $("page-grid").classList.add("reordering");
+      pageReorder = { pageId, x: e.clientX, y: e.clientY, finalIdx: null };
+      try { cell.setPointerCapture(e.pointerId); } catch {}
+      updateReorderTarget(e.clientX, e.clientY);
+      return;
+    }
+    if (e.cancelable) e.preventDefault();
+    pageReorder.x = e.clientX;
+    pageReorder.y = e.clientY;
+    updateReorderTarget(e.clientX, e.clientY);
+    if (!pageReorderScrollFrame) pageReorderScrollFrame = requestAnimationFrame(autoScrollPageReorder);
+  });
+  const end = (e) => {
+    if (e.pointerId !== pointerId) return;
+    clearTimer();
+    pointerId = null;
+    if (longed && dragged) {
+      if (e.cancelable) e.preventDefault();
+      void finishPageReorder();
+    } else if (longed) {
+      pageReorderArmed = false;
+      clearReorderFeedback();
+    } else {
+      onTap();
+    }
+  };
+  cell.addEventListener("pointerup", end);
+  cell.addEventListener("pointercancel", end);
+  cell.addEventListener("lostpointercapture", end);
+}
+$("page-grid").addEventListener("touchmove", (e) => {
+  if (pageReorderArmed && e.cancelable) e.preventDefault();
+}, { passive: false });
+
 // ---------------- 文档详情 ----------------
 async function openDoc(docId) {
   currentDocId = docId;
@@ -384,7 +545,10 @@ async function refreshDoc() {
     const selIdx = selected.indexOf(p.meta.id);
     if (selIdx >= 0) cell.classList.add("selected");
     cell.innerHTML = `
-      <img src="${src(p.thumb, bust)}" loading="lazy" />
+      <img src="${src(p.thumb, bust)}" loading="lazy" draggable="false" />
+      <button class="page-more" type="button" aria-label="页面操作" title="页面操作">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.7" fill="currentColor" stroke="none"/></svg>
+      </button>
       <span class="pnum">${i + 1}</span>
       ${p.meta.processing ? `<span class="processing-mark">处理中</span>` : ""}
       ${selIdx >= 0 ? `<span class="sel-badge">${selIdx + 1}</span>` : p.meta.ocr_done ? `<span class="ocr-mark">已识别</span>` : ""}`;
@@ -393,15 +557,18 @@ async function refreshDoc() {
     const pageId = p.meta.id;
     const currentPage = () => currentDoc.pages.find((item) => item.meta.id === pageId) || p;
     const pageIndex = () => currentDoc.pages.indexOf(currentPage());
-    attachPress(
-      cell,
-      () => currentPage().meta.processing
-        ? toast("页面仍在处理中，请稍候")
-        : (selectMode ? toggleSelect(pageId) : openPage(pageIndex())),
-      () => currentPage().meta.processing
-        ? toast("页面仍在处理中，请稍候")
-        : pageMenu(pageIndex())
-    );
+    const tapPage = () => currentPage().meta.processing
+      ? toast("页面仍在处理中，请稍候")
+      : (selectMode ? toggleSelect(pageId) : openPage(pageIndex()));
+    // 显式按钮替代长按菜单：点击即弹，稳定且符合用户预期
+    const moreBtn = cell.querySelector(".page-more");
+    moreBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+    moreBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (currentPage().meta.processing) return toast("页面仍在处理中，请稍候");
+      pageMenu(pageIndex());
+    });
+    attachPageCellInteraction(cell, pageId, tapPage);
     grid.appendChild(cell);
   });
 }

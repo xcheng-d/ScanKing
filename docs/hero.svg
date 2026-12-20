@@ -50,7 +50,7 @@
     <rect x="450" y="228" width="116" height="40" rx="20" fill="#e7eeff"/>
     <text x="508" y="254" text-anchor="middle" fill="#2f6bff">透视矫正</text>
     <rect x="580" y="228" width="116" height="40" rx="20" fill="#e7eeff"/>
-    <text x="638" y="254" text-anchor="middle" fill="#2f6bff">五种滤镜</text>
+    <text x="638" y="254" text-anchor="middle" fill="#2f6bff">六种滤镜</text>
     <rect x="710" y="228" width="132" height="40" rx="20" fill="#e7eeff"/>
     <text x="776" y="254" text-anchor="middle" fill="#2f6bff">导出 PDF</text>
     <rect x="856" y="228" width="170" height="40" rx="20" fill="#e7eeff"/>

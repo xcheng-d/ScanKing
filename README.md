@@ -3,6 +3,7 @@
 <img src="docs/hero.svg" alt="扫描王 ScanKing — 免费、无广告、完全离线的文档扫描 App" width="860" />
 
 <p>
+  <img src="https://img.shields.io/badge/Version-0.1.6-2f6bff" alt="Version 0.1.6" />
   <img src="https://img.shields.io/badge/License-MIT-2f6bff" alt="MIT" />
   <img src="https://img.shields.io/badge/Platform-Android%20%7C%20Windows-2f6bff" alt="Platform" />
   <img src="https://img.shields.io/badge/Rust-2021-orange" alt="Rust" />
@@ -11,7 +12,7 @@
 </p>
 
 **被扫描 App 的收费和广告气到，于是用 Rust 写了一个自己的。**
-数据永远只在你的设备上 —— 无广告、无会员、无网络请求。
+数据永远只在你的设备上 —— 无广告、无会员、运行期无网络请求。
 
 </div>
 
@@ -21,32 +22,70 @@
   <img src="docs/screens.svg" alt="文档库 / 智能裁剪 / 页面操作" width="920" />
 </p>
 
-<!-- 真机截图：手机截图后放进 docs/ 并取消下面的注释（矢量图可同时保留或删除）
-<p align="center">
-  <img src="docs/shot-library.png" width="230" />
-  <img src="docs/shot-crop.png" width="230" />
-  <img src="docs/shot-result.png" width="230" />
-</p>
--->
+## 项目简介
 
-## 功能
+ScanKing（扫描王）是一个**完全离线**的文档扫描工具：用手机或电脑摄像头拍摄纸质材料，自动检测边界、透视矫正、增强为可打印的扫描件，再导出 PDF、保存图片或进行离线 OCR 识别。
 
-- 拍照或相册导入（设备支持时优先使用原生静态拍照）；原始图片字节写入后即可继续拍摄，方向校正、缩放、预览图、边缘检测、透视矫正和缩略图在后台生成，未检测到边框时提示手动检查
-- 手动四角微调（带放大镜）、顺/逆时针旋转
-- 五种滤镜：原图 / 增强（提亮去底色）/ 黑白文档 / 灰度 / 去阴影
-- 多页文档：批量拍摄、排序、删除；添加页时可点缩略图预览并直接编辑
-- 多页编辑：编辑器内直接切换页面；裁剪时可实时预览旋转；文档详情中可多选页面并批量旋转
-- 页面预览：上一页/下一页切换；支持缩放、拖动及双指扭转旋转
-- 层级返回：文档库、文档详情、页面预览和编辑器按进入顺序返回；从相机缩略图预览返回时回到相机，并重新初始化相机
-- 空扫描清理：新建扫描后未添加页面便退出时自动删除空文档；已有文档的添加页面流程不受影响
-- 导出 PDF（自适应页面或 A4 居中），可调图像质量
-- 离线 OCR 中英文识别（PaddleOCR v4 模型 + 纯 Rust 推理，不联网）
-- 一键分享到微信 / QQ 等（系统分享面板），图片和 PDF 均可
-- 页面图片保存到系统相册（Pictures/ScanKing）
-- 全文搜索：按文档名、标签、识别文字搜索
-- 证件拼页：正反面合成一张 A4
-- 文档库管理：重命名、标签、深色模式，磨砂质感 Clean UI
-- 无广告、无会员，扫描数据只保存在本地设备
+它适合处理合同、发票、证件、书页、白板等场景。图像算法与 OCR 推理均为纯 Rust 实现（无 OpenCV、无原生动态库），应用运行时不发起任何 HTTP 请求，文档只保存在本机应用私有目录。
+
+- **已验证平台**：Windows 桌面、Android（真机/模拟器）。
+- **iOS**：仓库中仅有图标资源，暂无构建文档与脚本。
+- **当前版本**：`0.1.6`（见 `src-tauri/tauri.conf.json`）。
+
+## 核心特性
+
+### 拍摄与导入
+
+- 新建扫描或为已有文档添加页；设备支持时优先使用原生静态拍照（`ImageCapture.takePhoto()`），失败自动回退视频帧截图。
+- 桌面上使用原生多选文件对话框，Android 使用系统相册选择器。
+- **快速响应**：原图字节先写入磁盘并立即返回，方向校正、缩放、边缘检测、失焦检测、预览图与缩略图在后台并行生成，处理期间可继续拍摄下一张。
+- 边缘检测置信度低于 `0.45` 时提示手动检查裁剪框；Laplacian 清晰度低于阈值时提示可能拍糊、建议重拍。两者只提示，不阻断保存。
+- 新建扫描后未添加页面就退出会自动清理空文档；从相机缩略图返回会回到相机并重新初始化。
+
+### 智能检测与裁剪
+
+- 多组自适应 Canny / 梯度阈值与色差边缘提取；候选四边形按矩形度、边缘支持率、面积占比综合评分。
+- 全分辨率梯度采样 + 抛物线插值 + 最小二乘直线拟合，实现**角点亚像素精化**；单应矩阵透视矫正采用 Catmull-Rom 双三次采样。
+- 编辑器支持：拖动四角微调（2.4× 放大镜）、拖动边中点平移整条边、拖动四边形内部整体移动；可一键“自动检测”或设为“整页”。
+- 裁剪阶段可旋转预览，点击“下一步”才持久化几何与重处理；编辑区支持 `1×–4×` 缩放、按钮/滚轮/双击缩放与拖动平移。
+
+### 六种滤镜与画质增强
+
+| 滤镜 | 标识 | 说明 |
+|---|---|---|
+| 原图 | `original` | 不做滤镜处理 |
+| 增强 | `enhance` | 提亮、去底色，带自适应 USM 锐化 |
+| 黑白 | `bw` | 白底黑字，可调风格参数 |
+| 黑字红章 | `bw_red` | **新页默认**，正文转黑、红章/红字保留红色 |
+| 灰度 | `gray` | 灰度扫描件 |
+| 去阴影 | `shadow` | 灰度 + 阴影抑制 |
+
+- **黑白参数**：柔和 / 经典 / 高对比三种预设，以及对比度、亮度、颗粒感三个滑块（范围均为 `-50 ~ 50`）；预览 180ms 防抖，确认后写入页面元数据。
+- **黑字红章**：基于相对纸面红度、红区抑制与连通域去噪，红色印章压在黑字上也能保留，避免黑边/红边。
+- **二值化与锐化**：使用 33×33 局部窗口的 Sauvola 软边界二值化与软门控 USM，平坦区域不过度锐化。
+- 滤镜阶段**按住图片可查看未滤镜原图**，方便对比效果。
+
+### 多页与批量操作
+
+- 文档详情页缩略图**长按约 420ms 后拖动排序**，拖到屏幕边缘自动滚动，松手保存顺序。
+- 文档菜单进入**批量旋转 / 批量移动 / 批量修改滤镜**模式后，可在页面网格上**滑动连续选择**，边缘自动滚动；底部显示已选页数。
+- 批量修改滤镜可一次将多种滤镜之一应用到所有选中页；批量移动可把选中页迁入其他文档（失败自动回滚）。
+- 编辑器内可直接切换到上一页 / 下一页，切换前自动保存当前页几何。
+- 添加页时点击缩略图会打开页面预览，在预览中再点“编辑”进入编辑器。
+- **证件拼页**：选择两页合成一张 2480×3508 的 A4 白底页面，上下居中、中间虚线，追加到文档末尾。
+
+### 页面预览与导航
+
+- 上一页 / 下一页切换；单指拖动平移（放大后生效）、双指缩放与扭转旋转、滚轮缩放、双击在 `1×/2×` 间切换。
+- 单指横向滑动 ≥ 56px 快速换页。
+- 层级返回：文档库 → 文档详情 → 页面预览 → 裁剪/滤镜编辑器；按进入顺序逐级返回，从文档库根界面返回才退出应用。
+
+### OCR、搜索与导出
+
+- 离线 OCR：PaddleOCR v4 ONNX 模型 + `tract-onnx` 纯 Rust 推理，支持中英文；首次识别自动从内置资源安装模型，结果按页缓存为 `ocr.txt`，重复识别直接复用。
+- 全文搜索：按文档标题、标签或 OCR 识别文本搜索。
+- PDF 导出：可选“自适应页面”或“A4 居中”，图像质量滑块 `50–95`（默认 `85`），输出到应用数据目录的 `library/exports/`。
+- Android 支持系统分享面板（微信/QQ 等）并将页面图片保存到 `Pictures/ScanKing`；Windows 将图片保存到 `%USERPROFILE%\Pictures\ScanKing`，并提供“打开 PDF/图片”入口。**桌面端暂不支持系统分享。**
 
 ## 工作原理
 
@@ -54,236 +93,217 @@
   <img src="docs/flow.svg" alt="拍摄 → 自动检测边缘 → 透视矫正 → OCR / 导出 PDF" width="860" />
 </p>
 
-拍摄后自动完成：缩放灰度 → 多组自适应 Canny / 梯度阈值与色差边缘提取 → 候选四边形按面积、凸性、边缘支持、画面边界和内外对比度综合评分 → 亚像素边缘精化 → 单应矩阵透视矫正（Catmull-Rom 双三次采样）→ 滤镜增强。低置信度时保留整图并提示手动调整。OCR 由纯 Rust 推理引擎 tract 运行 PaddleOCR v4 模型，全程离线。
+拍摄后前端仅做快速写入，后端并行完成：EXIF 方向校正与缩放 → 灰度/模糊/色差边缘提取 → 多候选四边形评分 → 全分辨率亚像素角点精化 → 单应矩阵透视矫正 → 滤镜 / 二值化 / 锐化 → 预览图与缩略图生成。低置信度和疑似失焦只给出提示，不阻断流程。OCR 由 `tract-onnx` 运行 PaddleOCR v4 模型（检测 `960×960`，识别高度 `48`，方向分类宽度 `192`），全程离线。
 
-## 架构
+## 技术栈与架构
 
-```
-core/       scanking-core：边缘检测、透视矫正、滤镜、PDF 生成、OCR、文档存储（纯 Rust，已含完整测试）
-src-tauri/  Tauri 2 应用壳 + 命令层
-ui/         前端界面（原生 JS，无构建步骤）
-ui/models/  OCR 模型（运行 scripts/fetch_models 下载，keys.txt 已内置）
-scripts/    模型下载脚本
-```
+| 层 | 技术 | 说明 |
+|---|---|---|
+| 核心库 | 纯 Rust（`scanking-core`） | 检测、矫正、滤镜、PDF、OCR、文档存储，自带完整测试 |
+| 应用壳 | Tauri 2 | 桌面窗口、Android JNI、原生菜单、文件/分享/打开命令 |
+| 前端 | 原生 HTML / CSS / JavaScript | 无框架、无 `package.json`、无构建步骤 |
+| OCR | PaddleOCR v4 ONNX + `tract-onnx` | 模型随应用打包，首次使用自动安装 |
+| 图像处理 | `image` / `imageproc` / `rayon` | 无 OpenCV、无原生动态库 |
 
-图像处理全部为纯 Rust 实现（无 OpenCV、无原生动态库），交叉编译到 Android 零额外依赖。
-OCR 用 [tract](https://github.com/sonos/tract) 推理 PaddleOCR ONNX 模型（Apache-2.0）。
+- Rust workspace 包含两个成员：`core` 与 `src-tauri`。
+- 根 `Cargo.toml` 已配置开发期优化与 Release 的 LTO / `codegen-units=1` / `strip` / `opt-level="z"`。
+- `core` 默认启用 `ocr` feature；若不需要 OCR 可用 `--no-default-features` 构建。
 
----
+## 安装与依赖
 
-## 从零到 APK（Windows）
+### 平台与运行环境
 
-### 1. 安装工具链
+| 用途 | 要求 |
+|---|---|
+| 桌面开发/运行 | Windows 10/11；Rust stable（建议 ≥ 1.77）；Visual Studio Build Tools“使用 C++ 的桌面开发” |
+| Android 构建 | Android Studio（SDK Platform 34+、Build-Tools、NDK side by side、Command-line Tools、Platform-Tools）；JDK 17 |
+| 环境变量 | `ANDROID_HOME`、`NDK_HOME`、`JAVA_HOME`；脚本会自动设置 `ANDROID_NDK_HOME` / `ANDROID_NDK_ROOT` |
+| Rust targets | `aarch64-linux-android`、`armv7-linux-androideabi`、`i686-linux-android`、`x86_64-linux-android` |
+| Tauri CLI | `cargo install tauri-cli --version "^2"`（构建脚本会优先下载预编译 CLI） |
+| 前端 | 无 Node/npm 依赖，直接修改 `ui/` 下的静态文件即可 |
 
-1. **Rust**：https://rustup.rs 下载运行 `rustup-init.exe`，一路默认。
-   需要 rustc ≥ 1.77（建议直接最新 stable）。
-2. **Visual Studio Build Tools**（rustup 会提示）：勾选"使用 C++ 的桌面开发"。
-3. **Android Studio**：https://developer.android.com/studio 安装后打开
-   SDK Manager，勾选安装：
-   - SDK Platform（Android 14/API 34 或更高）
-   - SDK Build-Tools
-   - NDK (Side by side)
-   - Android SDK Command-line Tools
-   - Android SDK Platform-Tools
-4. **JDK 17**：Android Studio 自带（`jbr` 目录），或单独装 Temurin 17。
-5. 设置环境变量（系统设置 → 环境变量，按你的实际路径改）：
+仓库中没有 `rust-toolchain` 文件，使用当前 stable 工具链即可；若遇到新版依赖要求更高的 rustc，执行 `rustup update`。
 
-   ```
-   ANDROID_HOME = C:\Users\<你>\AppData\Local\Android\Sdk
-   NDK_HOME     = %ANDROID_HOME%\ndk\<版本号目录>
-   JAVA_HOME    = C:\Program Files\Android\Android Studio\jbr
-   ```
+### 获取源码与 OCR 模型
 
-6. 安装 Rust 的 Android 目标和 Tauri CLI：
+```powershell
+git clone <仓库地址> ScanKing
+cd ScanKing
 
-   ```
-   rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
-   cargo install tauri-cli --version "^2"
-   ```
-
-### 2. 下载 OCR 模型（一次即可）
-
-```
+# 下载 PaddleOCR v4 模型（约 16 MB，从 PyPI rapidocr-onnxruntime 提取）
 powershell -ExecutionPolicy Bypass -File scripts\fetch_models.ps1
 ```
 
-模型（约 16 MB）会放进 `ui/models/`，打包时自动内置进 App，首次启动自动安装。
-不下载模型 App 也能正常用，只是 OCR 功能会提示未安装。
+模型放入 `ui/models/`：`det.onnx`、`rec.onnx`、`cls.onnx`（可选）与 `keys.txt`（随仓库提供）。`*.onnx` 被 `.gitignore` 忽略，重新克隆后需再次下载或在打包时由构建脚本下载。不下载模型也能使用扫描、滤镜和 PDF 功能，只是 OCR 会提示未安装。
 
-### 3. 先在 Windows 桌面上跑起来（可选但推荐）
+## 配置方式
 
+### 应用与权限配置
+
+| 配置项 | 文件 | 当前值 / 说明 |
+|---|---|---|
+| 产品名 / 版本 / ID | `src-tauri/tauri.conf.json` | `ScanKing` / `0.1.6` / `com.ng.scanking` |
+| 主窗口 | `src-tauri/tauri.conf.json` | 标题“扫描王 ScanKing”，`430×880`，可缩放 |
+| 资产协议 | `src-tauri/tauri.conf.json` | `protocol-asset` 开启，scope 为 `$APPDATA/**` |
+| 前端目录 | `src-tauri/tauri.conf.json` | `frontendDist: "../ui"`，静态资源无需构建 |
+| 权限 | `src-tauri/capabilities/default.json` | `core:default`、`dialog:default`、`opener:default`；允许打开 `$APPDATA/**` 路径 |
+
+### 用户可调设置
+
+| 设置 | 位置 | 默认值 / 范围 |
+|---|---|---|
+| 主题 | 前端 `localStorage.theme` | `dark` / `light`；未设置时跟随系统 `prefers-color-scheme` |
+| 黑白滤镜参数 | `BwParams` + 编辑器滑块 | 预设：柔和 `(-20,10,-30)`、经典 `(0,0,0)`、高对比 `(30,0,10)`；每项 `-50 ~ 50` |
+| PDF 质量 | 导出弹窗滑块 | `50 ~ 95`，默认 `85`；后端校验范围 `30 ~ 95` |
+| PDF 模式 | 导出弹窗 | `fit`（按页面自适应）或 `a4`（A4 居中，18pt 边距） |
+| OCR 参数 | `core/src/ocr.rs` | `DET_SIZE=960`、`DET_THRESH=0.30`、`BOX_SCORE_THRESH=0.45`、`REC_H=48`、`CLS_W=192` |
+| 检测与质量 | `core/src/detect.rs`、`core/src/quality.rs` | 检测缩图长边 `600`；低置信阈值 `0.45`；失焦阈值 `80.0` |
+| 图像尺寸/编码 | `core/src/store.rs` | 导入长边 `3200`、预览 `1600`、缩略图 `420`；JPEG 质量原图 `92`/工作图 `88`/预览 `82`/缩略图 `78` |
+| 相机 | `ui/app.js` | `facingMode: environment`，理想分辨率 `2560×1440`，视频帧 JPEG `0.93` |
+| 手势 | `ui/app.js` | 缩略图长按 `420ms`（容差 `10px`）、页面菜单长按 `520ms`、批量选择边缘 `48px`、排序边缘 `56px`、预览滑动 `56px`、双击间隔 `320ms`、缩放 `1×–4×` |
+
+文档级状态（标题、标签、页面顺序、滤镜、四角、旋转、黑白参数、OCR 与处理状态等）保存在应用数据目录的 `library/` 下，每个文档一个 `meta.json`，没有独立的用户配置面板。
+
+### 构建脚本参数
+
+```powershell
+# build.bat 是双击入口；底层脚本参数如下
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_apk.ps1 `
+  -Release -Target aarch64
 ```
+
+- `-Release`：构建 Release 包（默认 Debug，可安装）；Release 启用 LTO 与体积优化。
+- `-Target`：`aarch64`（默认）、`armv7`、`i686`、`x86_64`、`all`。
+- `-Reinit`：删除并重新初始化 `src-tauri/gen/android`。
+- `-NoMirror`：不使用国内 Gradle/Maven/rustup 镜像。
+- 脚本会自动拉取 Rust target 与 Tauri CLI、下载模型、初始化 Android 工程、配置相机权限/FileProvider/返回行为、生成图标并打补丁；日志写入 `scripts/build.log`。
+
+## 使用示例
+
+### 命令速查
+
+```powershell
+# 桌面开发（手机比例窗口，可调试全部功能）
 cargo tauri dev
-```
 
-会弹出一个手机比例的窗口，扫描、滤镜、PDF、OCR 全部功能都能直接调试（相机用摄像头或"相册导入"）。
-Windows 桌面窗口提供“文件 / 编辑 / 视图 / 帮助”原生菜单，可新建扫描、添加页面、返回、编辑页面、缩放预览和切换主题。
-在 Android 上按系统返回键会优先返回应用内上一层；从文档库根界面返回才会退出应用。页面按“文档库 → 文档详情 → 页面预览 → 裁剪/滤镜编辑器”的层级返回；从相机缩略图进入页面预览后返回，会回到相机页。新建扫描若未添加页面就返回或关闭相机，会自动删除空文档并回到文档库；已有文档中添加页面则返回原文档详情，页面内容会刷新。
-
-### 4. 初始化 Android 工程（一次即可）
-
-若使用 `scripts\build_apk.ps1`，脚本会自动初始化 Android 工程并配置相机权限、运行时权限请求及系统返回处理；可跳过本节的手动补丁步骤。直接使用 Tauri CLI 初始化时，再按下面步骤手动配置：
-
-```
-cargo tauri android init
-cargo tauri icon app-icon.png
-```
-
-然后配置相机权限和系统返回：
-
-**a) 相机权限声明** — 编辑 `src-tauri/gen/android/app/src/main/AndroidManifest.xml`，
-在 `<application>` 标签之前加入：
-
-```xml
-<uses-permission android:name="android.permission.CAMERA" />
-<uses-feature android:name="android.hardware.camera" android:required="false" />
-```
-
-**b) 相机权限与系统返回行为** — 编辑
-`src-tauri/gen/android/app/src/main/java/com/ng/scanking/MainActivity.kt`，替换为：
-
-```kotlin
-package com.ng.scanking
-
-import android.Manifest
-import android.content.Context
-import android.content.pm.PackageManager
-import android.os.Bundle
-import android.util.Log
-import android.view.View
-import android.view.ViewGroup
-import android.webkit.WebView
-import androidx.activity.OnBackPressedCallback
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
-
-class MainActivity : TauriActivity() {
-  companion object {
-    @JvmStatic
-    private external fun nativeInit(context: Context)
-  }
-
-  override fun onCreate(savedInstanceState: Bundle?) {
-    super.onCreate(savedInstanceState)
-    try {
-      nativeInit(applicationContext)
-    } catch (e: Throwable) {
-      Log.e("ScanKing", "nativeInit failed", e)
-    }
-    onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-      override fun handleOnBackPressed() {
-        val webView = findWebView(window.decorView)
-        if (webView?.canGoBack() == true) {
-          webView.goBack()
-        } else {
-          isEnabled = false
-          try {
-            onBackPressedDispatcher.onBackPressed()
-          } finally {
-            isEnabled = true
-          }
-        }
-      }
-    })
-    if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
-        != PackageManager.PERMISSION_GRANTED) {
-      ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 1001)
-    }
-  }
-
-  private fun findWebView(view: View): WebView? {
-    if (view is WebView) return view
-    if (view is ViewGroup) {
-      for (i in 0 until view.childCount) {
-        findWebView(view.getChildAt(i))?.let { return it }
-      }
-    }
-    return null
-  }
-}
-```
-
-如果编译报找不到 `androidx.core`，在 `src-tauri/gen/android/app/build.gradle.kts` 的
-`dependencies { }` 里加一行：
-
-```kotlin
-implementation("androidx.core:core-ktx:1.13.1")
-```
-
-### 5. 真机调试 / 打包
-
-手机开 USB 调试连电脑：
-
-```
-cargo tauri android dev          # 直接装到手机上运行
-```
-
-打正式 APK：
-
-```
+# Android 真机调试 / 打包
+cargo tauri android dev
 cargo tauri android build --apk
-```
 
-产物在 `src-tauri/gen/android/app/build/outputs/apk/`。
-
-也可以使用项目构建脚本生成 APK。默认构建可安装的 Debug 包；发布或减小 APK 体积时使用 Release，并只构建目标手机架构（常见新款 Android 手机为 `aarch64`）：
-
-```
+# 一键构建 APK（产物复制到项目根目录）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_apk.ps1 -Release -Target aarch64
-```
 
-Release 会启用 Rust 链接时优化、体积优化和符号剥离。OCR 模型约 16 MB，会随应用一起打包；不打包模型可进一步减小 APK，但应用将不能使用内置离线 OCR。注意：当前 `build_apk.ps1` 在模型缺失时会尝试下载模型。首次 Release 构建会生成签名密钥，请妥善备份 `scanking.keystore` 和 `src-tauri/gen/android/keystore.properties`，后续更新需要沿用同一签名。
-构建脚本会将 APK 复制到项目根目录的 `ScanKing-debug.apk` 或 `ScanKing-release.apk`。
-
-**签名**（发布用，自用 debug 包可跳过）：
-
-```
-keytool -genkey -v -keystore scanking.keystore -alias scanking -keyalg RSA -keysize 2048 -validity 10000
-```
-
-在 `src-tauri/gen/android/keystore.properties` 写入：
-
-```
-storeFile=C:\\路径\\scanking.keystore
-storePassword=你的密码
-keyAlias=scanking
-keyPassword=你的密码
-```
-
-再按 [Tauri 官方 Android 签名文档](https://tauri.app/distribute/sign/android/) 在
-`app/build.gradle.kts` 里启用 signingConfig（约 10 行，文档有完整示例）。
-
----
-
-## 开发者自测
-
-核心库自带完整测试（检测精度、矫正、滤镜、存储流程、PDF 结构）：
-
-```
+# 核心库测试
 cargo test -p scanking-core
-```
 
-OCR 端到端测试（需先跑 fetch_models 下载模型；找一张含 "Hello 123" 文字的图片）：
-
-```
-$env:SK_MODELS="ui\models"; $env:SK_OCR_IMG="测试图.png"
+# OCR 端到端测试（先下载模型并准备含 "Hello 123" 的测试图）
+$env:SK_MODELS = "ui\models"; $env:SK_OCR_IMG = "测试图.png"
 cargo test -p scanking-core --test ocr_e2e -- --nocapture
 ```
 
-## 常见问题
+Windows 用户也可直接双击 `build.bat` 构建 Debug APK。
 
-- **Gradle 下载慢/失败（国内网络）**：编辑 `src-tauri/gen/android/build.gradle.kts`，
-  在 `repositories` 里把 `google()`、`mavenCentral()` 之前加上腾讯镜像：
-  `maven("https://mirrors.cloud.tencent.com/nexus/repository/maven-public/")`。
-  Gradle 本体镜像可在 `gen/android/gradle/wrapper/gradle-wrapper.properties` 里把
-  `services.gradle.org` 换成 `mirrors.cloud.tencent.com/gradle`。
-- **依赖要求更高 rustc**：装最新 stable 即可（`rustup update`）。若暂时用不了新版本，
-  可锁旧版依赖：`cargo update kstring@2.0.3 --precise 2.0.2`。
-- **相机预览黑屏**：确认做了第 4 步的两处修改并重新安装 App；个别机型 WebView 不放行
-  getUserMedia 时，界面会自动提供"系统相机拍摄 / 相册导入"备用入口，功能不受影响。
-- **OCR 速度**：纯 CPU 推理，整页识别在中端手机上约 3～10 秒；桌面上 1～2 秒。
-- **数据存哪了**：全部在 App 私有目录（Android：`/data/data/com.ng.scanking/`），
-  导出的 PDF 在其中 `library/exports/`，可用"打开 PDF"直接调系统查看器。
+### 典型扫描流程
+
+1. 在文档库点击 `+` 新建扫描（或在文档中点“添加页”）。
+2. 拍照或从相册/文件选择图片；支持连续拍摄，导入后页面会在后台处理并自动刷新。
+3. 打开页面进入预览；点击“编辑”进入编辑器。
+4. **裁剪阶段**：检查自动识别的四角；拖动角点、边中点或整个四边形微调；可旋转预览，点“下一步”应用。
+5. **滤镜阶段**：选择滤镜（默认黑字红章）；黑白滤镜可切换预设或调整参数；按住图片查看原图对比；点“完成”。
+6. 返回文档详情，可执行 OCR、批量操作、证件拼页或导出 PDF。
+
+### 批量整理页面
+
+1. 打开文档 → 文档菜单 → 选择“批量旋转页面 / 批量移动页面 / 批量修改滤镜”。
+2. 在页面网格上滑动选择多页（边缘自动滚动）。
+3. 底部选择目标操作：顺/逆时针 90°、目标文档或滤镜类型。
+4. 也可以在页面网格上长按缩略图直接拖动排序。
+
+### OCR 与导出
+
+1. 文档菜单选择“全文识别”或页面菜单选择“识别文字”；首次会自动安装 OCR 模型。
+2. 在文档库搜索框输入标题、标签或识别到的文字即可检索。
+3. 文档详情点“导出 PDF”，选择 `fit`/`a4` 与质量后导出；导出成功后可“打开 PDF”“分享”或“查看保存位置”。
+4. Android 可在页面菜单“保存图片到相册 / 分享图片”；Windows 图片保存在 `%USERPROFILE%\Pictures\ScanKing`。
+
+## 目录结构
+
+```text
+ScanKing/
+├─ Cargo.toml                    # Rust workspace + 构建 profile
+├─ build.bat                     # Windows 双击构建 APK 入口
+├─ app-icon.png                  # Tauri 图标源图
+├─ README.md
+├─ LICENSE
+├─ core/                         # 纯 Rust 核心库 scanking-core
+│  ├─ Cargo.toml
+│  ├─ src/
+│  │  ├─ lib.rs                  # 模块出口
+│  │  ├─ detect.rs               # 边缘检测 + 亚像素角点精化
+│  │  ├─ quality.rs              # Laplacian 失焦检测
+│  │  ├─ geometry.rs             # 四边形、单应矩阵、透视矫正
+│  │  ├─ resize.rs               # Catmull-Rom / box 缩放
+│  │  ├─ filters.rs              # 六种滤镜、BwParams、Sauvola、USM
+│  │  ├─ idcard.rs               # 证件拼页
+│  │  ├─ pdf.rs                  # PDF 1.4 直写
+│  │  ├─ ocr.rs                  # tract + PaddleOCR
+│  │  └─ store.rs                # 文档库、页面缓存、导入/导出
+│  ├─ examples/bwred_debug.rs
+│  └─ tests/
+│     ├─ pipeline.rs
+│     └─ ocr_e2e.rs
+├─ src-tauri/                    # Tauri 2 应用壳与命令层
+│  ├─ Cargo.toml
+│  ├─ build.rs
+│  ├─ tauri.conf.json
+│  ├─ capabilities/default.json
+│  ├─ icons/                     # 由 app-icon.png 生成
+│  └─ src/
+│     ├─ main.rs                 # 桌面入口
+│     ├─ lib.rs                  # 命令注册、入口、Windows 菜单
+│     └─ android.rs              # Android JNI：分享 / 打开 / 相册
+├─ ui/                           # 原生前端，无构建步骤
+│  ├─ index.html
+│  ├─ app.js
+│  ├─ style.css
+│  └─ models/                    # det/rec/cls.onnx（脚本下载）+ keys.txt（随仓库）
+├─ scripts/
+│  ├─ build_apk.ps1              # 一键 Android 构建
+│  ├─ fetch_models.ps1           # Windows 模型下载
+│  ├─ fetch_models.sh            # macOS/Linux 模型下载
+│  └─ ocr_test.ps1               # OCR 测试辅助
+└─ docs/                         # README 使用的 SVG 图示
+   ├─ hero.svg
+   ├─ screens.svg
+   └─ flow.svg
+```
+
+忽略项：`target/`、`src-tauri/gen/`、`node_modules/`、`*.apk`、`*.log`、`*.keystore`、`keystore.properties`、`*.onnx` 等。
+
+## 常见问题与注意事项
+
+- **数据存在哪里？** 文档库位于应用数据目录下的 `library/`（Android 为应用私有目录 `/data/data/com.ng.scanking/`），PDF 导出到 `library/exports/`。应用退出不会上传任何数据。
+- **会联网吗？** 运行时不会。网络访问只发生在构建/辅助阶段：下载 OCR 模型、安装 Rust/Tauri CLI、拉取 Gradle/Maven 依赖。
+- **支持哪些图片格式？** 导入实际只接受 **JPEG 与 PNG**。系统选择器可能列出 webp/bmp/tiff/gif，但这些格式会被核心层拒绝，请先转换。
+- **OCR 模型找不到 / 识别失败？** 运行 `scripts/fetch_models.ps1` 下载模型后重新打包；首次识别会自动安装内置模型。模型损坏时后端会清理并提示再点一次识别。OCR 为纯 CPU 推理，中端手机约 3–10 秒，桌面约 1–2 秒。
+- **相机预览黑屏？** 确认已配置 Android 相机权限与 `MainActivity`。若 WebView 不放行 `getUserMedia`，界面会自动提供“系统相机拍摄 / 相册导入”备用入口。
+- **分享和保存的平台差异**：系统分享面板仅 Android 可用；Windows 可保存图片到 `Pictures\ScanKing` 并用“打开”查看；其他平台相关操作会返回不支持提示。Android 分享依赖 Tauri FileProvider 的 `root-path`，不要注册第二个同类 provider。
+- **页面显示“处理中”怎么办？** 处理中的页面不能编辑、批量旋转/移动/改滤镜。请等待后台任务完成；连续拍摄由 `page_processing` 锁串行化，不会丢失页面。
+- **低置信度 / 拍糊提示会阻断吗？** 不会。它们只是 toast 提醒，仍可继续编辑与导出；建议手动检查裁剪框或重拍以获得更好效果。
+- **Gradle 下载慢（国内网络）？** 在 `src-tauri/gen/android/build.gradle.kts` 的 `repositories` 中于 `google()`、`mavenCentral()` 前加入腾讯镜像 `maven("https://mirrors.cloud.tencent.com/nexus/repository/maven-public/")`；Gradle 本体可在 `gradle-wrapper.properties` 中替换 `services.gradle.org` 为 `mirrors.cloud.tencent.com/gradle`。也可用 `-NoMirror` 关闭脚本的镜像替换。
+- **图标怎么改？** 替换 `app-icon.png` 后运行 `cargo tauri icon app-icon.png`，或重新运行构建脚本（自动执行，失败仅警告）。
+- **Release 签名**：首次 Release 构建会生成 `scanking.keystore` 与 `src-tauri/gen/android/keystore.properties`，二者已被 gitignore；后续更新必须沿用同一签名，升级前请备份。
+- **原生菜单**：Windows 桌面窗口提供“文件 / 编辑 / 视图 / 帮助”菜单，可新建扫描、添加页、返回、编辑页面、缩放预览与切换主题；没有传统键盘快捷键，均通过菜单项触发。
+
+## 测试
+
+核心库自带完整测试，覆盖检测精度、透视矫正、滤镜管线、存储流程与 PDF 结构：
+
+```powershell
+cargo test -p scanking-core
+```
+
+OCR 端到端测试需先下载模型并准备测试图片（见“命令速查”）。
 
 ## 致谢
 
